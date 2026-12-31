@@ -341,7 +341,7 @@ impl WgcRenderer {
             let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
                 &winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                3,
                 SizeInt32 {
                     Width: src_size.Width.max(16),
                     Height: src_size.Height.max(16),
@@ -455,8 +455,16 @@ impl WgcRenderer {
         }
     }
 
+    /// Drain and close all queued frames without presenting (used when hidden/minimized
+    /// so the WGC frame pool never fills up and stops firing FrameArrived).
+    pub fn drain_without_present(&mut self) {
+        while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
+            let _ = frame.Close();
+        }
+    }
+
     pub fn present_latest_frame(&mut self) -> Option<(i32, i32)> {
-        // Drain queued frames so the 2-frame pool never stalls; keep only the newest frame.
+        // Drain queued frames so the 3-frame pool never stalls; keep only the newest frame.
         let mut latest = self.frame_pool.TryGetNextFrame().ok()?;
         while let Ok(next) = self.frame_pool.TryGetNextFrame() {
             let _ = latest.Close();
@@ -475,7 +483,7 @@ impl WgcRenderer {
             let _ = self.frame_pool.Recreate(
                 &self.winrt_device,
                 DirectXPixelFormat::B8G8R8A8UIntNormalized,
-                2,
+                3,
                 content_size,
             );
             resized_src = Some((content_size.Width, content_size.Height));
@@ -487,7 +495,8 @@ impl WgcRenderer {
 
         unsafe {
             self.blit_with_shader(&src_tex);
-            let _ = self.swap_chain.Present(1, DXGI_PRESENT(0));
+            // Non-blocking Present(0, 0) keeps the Win32 message loop responsive.
+            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
         }
         let _ = frame.Close();
         resized_src
@@ -533,8 +542,9 @@ impl WgcRenderer {
         ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
         ctx.Draw(3, 0);
-        // Unbind SRV so WGC can reuse its frame pool texture safely
+        // Unbind SRV and flush so WGC can reuse its frame pool texture immediately.
         ctx.PSSetShaderResources(0, Some(&[None]));
+        ctx.Flush();
     }
 }
 

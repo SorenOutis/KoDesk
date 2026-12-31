@@ -40,6 +40,7 @@ const BTN_WIDTH: i32 = 28;
 const WM_PIP_CMD: u32 = WM_APP + 42;
 const WM_PIP_FRAME: u32 = WM_APP + 43;
 const TIMER_MONITOR_ID: usize = 1;
+const TIMER_WGC_PUMP_ID: usize = 2;
 
 const MENU_FOCUS: u32 = 1001;
 const MENU_RESTORE_BEHIND: u32 = 1002;
@@ -260,6 +261,7 @@ pub fn spawn_dwm_pip_window(
 
         let opacity = initial_opacity.clamp(0.3, 1.0);
 
+        let using_wgc = wgc_opt.is_some();
         STATE.with(|s| {
             *s.borrow_mut() = Some(WindowState {
                 source_hwnd,
@@ -282,6 +284,9 @@ pub fn spawn_dwm_pip_window(
         }
         let _ = InvalidateRect(dest_hwnd, None, true);
         let _ = SetTimer(dest_hwnd, TIMER_MONITOR_ID, 250, None);
+        if using_wgc {
+            let _ = SetTimer(dest_hwnd, TIMER_WGC_PUMP_ID, 33, None);
+        }
         let _ = ready_tx.send(Ok((dest_hwnd.0 as isize, pip_w, pip_h, is_min, active_engine)));
 
         let mut msg = MSG::default();
@@ -702,6 +707,25 @@ unsafe fn show_context_menu(hwnd: HWND) {
     }
 }
 
+unsafe fn pump_wgc_frame() {
+    STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            if let Some(ref mut wgc) = st.wgc {
+                if st.visible && !st.last_minimized {
+                    if let Some((nw, nh)) = wgc.present_latest_frame() {
+                        if nw > 200 && nh > 100 {
+                            st.last_src_size = (nw, nh);
+                            st.aspect_ratio = nh as f64 / nw as f64;
+                        }
+                    }
+                } else {
+                    wgc.drain_without_present();
+                }
+            }
+        }
+    });
+}
+
 unsafe extern "system" fn pip_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -714,20 +738,7 @@ unsafe extern "system" fn pip_wnd_proc(
             LRESULT(0)
         }
         WM_PIP_FRAME => {
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    if st.visible && !st.last_minimized {
-                        if let Some(ref mut wgc) = st.wgc {
-                            if let Some((nw, nh)) = wgc.present_latest_frame() {
-                                if nw > 200 && nh > 100 {
-                                    st.last_src_size = (nw, nh);
-                                    st.aspect_ratio = nh as f64 / nw as f64;
-                                }
-                            }
-                        }
-                    }
-                }
-            });
+            pump_wgc_frame();
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -842,6 +853,10 @@ unsafe extern "system" fn pip_wnd_proc(
             LRESULT(0)
         }
         WM_TIMER => {
+            if wparam.0 == TIMER_WGC_PUMP_ID {
+                pump_wgc_frame();
+                return LRESULT(0);
+            }
             if wparam.0 == TIMER_MONITOR_ID {
                 let mut closed = false;
                 let mut repaint = false;
@@ -896,6 +911,7 @@ unsafe extern "system" fn pip_wnd_proc(
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_MONITOR_ID);
+            let _ = KillTimer(hwnd, TIMER_WGC_PUMP_ID);
             if let Some(st) = STATE.with(|s| s.borrow_mut().take()) {
                 drop(st.wgc);
                 if let Some(t) = st.thumb_handle {
