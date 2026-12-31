@@ -9,7 +9,10 @@ use crate::platform::windows::enumerator::Win32WindowEnumerator;
 use crate::platform::windows::monitors::Win32MonitorProvider;
 use crate::platform::windows::pip_wgc;
 use crate::security::validate_directory_path;
-use crate::shortcuts::manager::{hide_launcher, show_launcher_at_cursor, ShortcutStatus};
+use crate::shortcuts::manager::{
+    hide_launcher, set_launcher_layout as apply_launcher_layout, show_launcher_at_cursor,
+    ShortcutStatus,
+};
 use crate::storage::{
     AppSettings, RecentTargetRecord, ShortcutBinding, WidgetInstanceRecord, WorkspaceRecord,
 };
@@ -71,7 +74,7 @@ pub fn list_pip_sessions(state: State<'_, AppState>) -> Vec<PipSessionInfo> {
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-pub fn start_pip(
+pub async fn start_pip(
     app: AppHandle,
     state: State<'_, AppState>,
     source_hwnd: isize,
@@ -244,6 +247,11 @@ pub fn show_launcher(app: AppHandle) -> Result<(), String> {
 #[tauri::command]
 pub fn close_launcher(app: AppHandle) {
     hide_launcher(&app);
+}
+
+#[tauri::command]
+pub fn set_launcher_layout(app: AppHandle, layout: String) -> Result<(), String> {
+    apply_launcher_layout(&app, &layout)
 }
 
 // ─── Widgets ────────────────────────────────────────────────────────────────

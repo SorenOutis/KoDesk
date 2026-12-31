@@ -2,7 +2,7 @@ use std::sync::{mpsc, Mutex};
 use std::thread;
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize};
 use windows::Win32::Foundation::{GetLastError, HWND};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT,
@@ -196,10 +196,44 @@ impl ShortcutManager {
     }
 }
 
+pub fn set_launcher_layout(app: &AppHandle, layout: &str) -> Result<(), String> {
+    let win = app
+        .get_webview_window("launcher")
+        .ok_or_else(|| "Launcher window not found.".to_string())?;
+    let provider = Win32MonitorProvider;
+    let (wl, wt, wr, wb) = if let Some(m) = provider.monitor_at_cursor() {
+        (m.work_left, m.work_top, m.work_right, m.work_bottom)
+    } else {
+        (0, 0, 1920, 1040)
+    };
+    let work_w = (wr - wl).max(440);
+    let work_h = (wb - wt).max(440);
+
+    if layout == "cards" {
+        let w = ((work_w as f64) * 0.78).round().clamp(760.0, 1080.0) as u32;
+        let h = ((work_h as f64) * 0.78).round().clamp(520.0, 740.0) as u32;
+        let px = wl + (work_w - w as i32) / 2;
+        let py = wt + (work_h - h as i32) / 2;
+        let _ = win.set_size(PhysicalSize::new(w, h));
+        let _ = win.set_position(PhysicalPosition::new(px, py));
+    } else {
+        let _ = win.set_size(LogicalSize::new(440.0, 440.0));
+        let size = win.outer_size().unwrap_or(PhysicalSize {
+            width: 440,
+            height: 440,
+        });
+        let px = wl + (work_w - size.width as i32) / 2;
+        let py = wt + (work_h - size.height as i32) / 2;
+        let _ = win.set_position(PhysicalPosition::new(px, py));
+    }
+    Ok(())
+}
+
 pub fn show_launcher_at_cursor(app: &AppHandle) -> Result<(), String> {
     let win = app
         .get_webview_window("launcher")
         .ok_or_else(|| "Launcher window not found.".to_string())?;
+    let _ = win.set_size(LogicalSize::new(440.0, 440.0));
     let provider = Win32MonitorProvider;
     let (cx, cy) = provider.cursor_position();
     let size = win.outer_size().unwrap_or(PhysicalSize {
