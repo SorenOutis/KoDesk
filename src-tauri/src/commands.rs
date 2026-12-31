@@ -102,9 +102,12 @@ pub fn update_pip_session(
     width: Option<i32>,
     opacity: Option<f64>,
     locked: Option<bool>,
+    interactive: Option<bool>,
     visible: Option<bool>,
 ) -> Result<PipSessionInfo, String> {
-    state.pip.update(&app, &id, width, opacity, locked, visible)
+    state
+        .pip
+        .update(&app, &id, width, opacity, locked, interactive, visible)
 }
 
 #[tauri::command]
