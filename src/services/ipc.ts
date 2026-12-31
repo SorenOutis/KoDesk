@@ -62,6 +62,8 @@ export const ipc = {
   focusPipSource: (id: string) => call<void>('focus_pip_source', { id }),
   restorePipBehind: (id: string) => call<void>('restore_pip_behind', { id }),
   focusWindow: (hwnd: number) => call<void>('focus_window', { hwnd }),
+  relaunchBrowserPipReady: (processName: string) =>
+    call<string>('relaunch_browser_pip_ready', { processName }),
   stopPip: (id: string) => call<void>('stop_pip', { id }),
   stopAllPip: () => call<void>('stop_all_pip'),
   toggleAllPipVisibility: () => call<boolean>('toggle_all_pip_visibility'),

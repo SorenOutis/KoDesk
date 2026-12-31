@@ -17,6 +17,26 @@ import type { PipSessionInfo, WindowInfo } from '@/types/kodesk';
 const store = useAppStore();
 const query = ref('');
 const actionError = ref<string | null>(null);
+const actionNotice = ref<string | null>(null);
+
+function isChromiumBrowser(processName: string): boolean {
+  const lower = processName.toLowerCase();
+  return lower.includes('opera') || lower.includes('msedge') || lower.includes('chrome');
+}
+
+async function relaunchBrowser(win: WindowInfo) {
+  actionError.value = null;
+  actionNotice.value = null;
+  try {
+    const msg = await ipc.relaunchBrowserPipReady(win.processName);
+    actionNotice.value = msg;
+    setTimeout(() => {
+      store.refreshWindows();
+    }, 1500);
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : String(err);
+  }
+}
 
 const filteredWindows = computed(() => {
   const q = query.value.trim().toLowerCase();
@@ -123,6 +143,14 @@ async function stopAll() {
     </div>
 
     <div
+      v-if="actionNotice"
+      class="rounded-md border px-3 py-2 text-xs"
+      style="border-color: rgba(48, 209, 88, 0.3); color: var(--success); background: rgba(48, 209, 88, 0.08)"
+    >
+      {{ actionNotice }}
+    </div>
+
+    <div
       v-if="actionError"
       class="rounded-md border px-3 py-2 text-xs"
       style="border-color: rgba(220, 38, 38, 0.3); color: var(--danger); background: rgba(220, 38, 38, 0.06)"
@@ -226,10 +254,20 @@ async function stopAll() {
               {{ w.processName }} · PID {{ w.pid }} · {{ w.width }}×{{ w.height }}
             </div>
           </div>
-          <button class="btn btn-primary shrink-0 px-3 py-1.5 text-xs" @click="startPipFor(w)">
-            <PictureInPicture2 :size="13" />
-            <span>Open PiP</span>
-          </button>
+          <div class="flex shrink-0 items-center gap-1.5">
+            <button
+              v-if="isChromiumBrowser(w.processName)"
+              class="btn px-2.5 py-1.5 text-xs"
+              title="Relaunch browser with occlusion-free flags so occluded video stays live"
+              @click="relaunchBrowser(w)"
+            >
+              Keep Video Live
+            </button>
+            <button class="btn btn-primary px-3 py-1.5 text-xs" @click="startPipFor(w)">
+              <PictureInPicture2 :size="13" />
+              <span>Open PiP</span>
+            </button>
+          </div>
         </div>
       </div>
     </section>

@@ -109,6 +109,7 @@ pub fn run() {
             commands::focus_pip_source,
             commands::restore_pip_behind,
             commands::focus_window,
+            commands::relaunch_browser_pip_ready,
             commands::stop_pip,
             commands::stop_all_pip,
             commands::toggle_all_pip_visibility,

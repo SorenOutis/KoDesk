@@ -122,6 +122,66 @@ pub fn focus_window(hwnd: isize) -> Result<(), String> {
     Win32WindowEnumerator.focus_window(hwnd)
 }
 
+/// Strictly allowlisted helper to relaunch a supported Chromium browser with
+/// occlusion-free flags so background video keeps rendering inside KoDesk PiP.
+#[tauri::command]
+pub fn relaunch_browser_pip_ready(process_name: String) -> Result<String, String> {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let lower = process_name.to_lowercase();
+    let local_app_data = std::env::var("LOCALAPPDATA").unwrap_or_default();
+
+    let (exe_candidates, image_name): (Vec<PathBuf>, &str) = if lower.contains("opera") {
+        (
+            vec![
+                PathBuf::from(&local_app_data).join(r"Programs\Opera GX\opera.exe"),
+                PathBuf::from(&local_app_data).join(r"Programs\Opera\opera.exe"),
+            ],
+            "opera.exe",
+        )
+    } else if lower.contains("msedge") || lower.contains("edge") {
+        (
+            vec![
+                PathBuf::from(r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"),
+                PathBuf::from(r"C:\Program Files\Microsoft\Edge\Application\msedge.exe"),
+            ],
+            "msedge.exe",
+        )
+    } else if lower.contains("chrome") {
+        (
+            vec![
+                PathBuf::from(r"C:\Program Files\Google\Chrome\Application\chrome.exe"),
+                PathBuf::from(r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe"),
+            ],
+            "chrome.exe",
+        )
+    } else {
+        return Err("Only Opera, Edge, and Chrome are supported for automatic relaunch.".to_string());
+    };
+
+    let exe = exe_candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .ok_or_else(|| format!("Could not locate installed executable for {}.", image_name))?;
+
+    // Terminate existing instances cleanly so Chromium applies the new launch flags.
+    let _ = Command::new("taskkill")
+        .args(["/IM", image_name, "/F", "/T"])
+        .output();
+    std::thread::sleep(std::time::Duration::from_millis(800));
+
+    Command::new(&exe)
+        .args([
+            "--disable-features=CalculateNativeWinOcclusion",
+            "--disable-backgrounding-occluded-windows",
+        ])
+        .spawn()
+        .map_err(|e| format!("Failed to relaunch {}: {}", image_name, e))?;
+
+    Ok(format!("Relaunched {} with occlusion-free video flags.", image_name))
+}
+
 #[tauri::command]
 pub fn stop_pip(app: AppHandle, state: State<'_, AppState>, id: String) -> Result<(), String> {
     state.pip.stop(&app, &id)
