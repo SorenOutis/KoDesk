@@ -175,6 +175,8 @@ pub fn relaunch_browser_pip_ready(process_name: String) -> Result<String, String
         .args([
             "--disable-features=CalculateNativeWinOcclusion",
             "--disable-backgrounding-occluded-windows",
+            "--disable-background-timer-throttling",
+            "--disable-renderer-backgrounding",
         ])
         .spawn()
         .map_err(|e| format!("Failed to relaunch {}: {}", image_name, e))?;

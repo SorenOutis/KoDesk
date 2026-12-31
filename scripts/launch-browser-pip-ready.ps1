@@ -4,7 +4,7 @@ param(
     [switch]$Restart
 )
 
-$flags = "--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows"
+$flags = "--disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-background-timer-throttling --disable-renderer-backgrounding"
 
 $candidates = switch ($Browser) {
     "opera" {

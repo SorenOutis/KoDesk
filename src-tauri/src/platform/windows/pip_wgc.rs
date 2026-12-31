@@ -1,4 +1,6 @@
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use windows::core::{w, HSTRING, Interface, PCSTR};
 use windows::Foundation::Metadata::ApiInformation;
@@ -15,7 +17,7 @@ use windows::Win32::Graphics::Direct3D::{
     ID3DBlob, D3D_DRIVER_TYPE_HARDWARE, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
 };
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11PixelShader,
     ID3D11RenderTargetView, ID3D11SamplerState, ID3D11ShaderResourceView, ID3D11Texture2D,
     ID3D11VertexShader, D3D11_COMPARISON_NEVER, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_FILTER_MIN_MAG_MIP_LINEAR, D3D11_SAMPLER_DESC, D3D11_SDK_VERSION,
@@ -198,6 +200,7 @@ pub struct WgcRenderer {
     session: GraphicsCaptureSession,
     _item: GraphicsCaptureItem,
     frame_event_token: EventRegistrationToken,
+    frame_pending: Arc<AtomicBool>,
     src_size: SizeInt32,
     dst_size: (u32, u32),
 }
@@ -276,6 +279,11 @@ impl WgcRenderer {
             let d3d_device = d3d_device.unwrap();
             let d3d_context = d3d_context.unwrap();
 
+            // Required for WGC CreateFreeThreaded to avoid concurrent D3D11 context stalls.
+            if let Ok(mt) = d3d_device.cast::<ID3D11Multithread>() {
+                let _ = mt.SetMultithreadProtected(true);
+            }
+
             let (vs, ps, sampler) = create_blit_pipeline(&d3d_device).map_err(|e| {
                 let _ = DestroyWindow(child_hwnd);
                 e
@@ -299,7 +307,7 @@ impl WgcRenderer {
                     Quality: 0,
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                BufferCount: 2,
+                BufferCount: 3,
                 Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
@@ -372,10 +380,18 @@ impl WgcRenderer {
             }
 
             let parent_raw = parent_hwnd.0 as isize;
+            let frame_pending = Arc::new(AtomicBool::new(false));
+            let pending_for_cb = frame_pending.clone();
             let handler = TypedEventHandler::new(
                 move |_pool: &Option<Direct3D11CaptureFramePool>, _args: &Option<windows::core::IInspectable>| {
-                    let target = HWND(parent_raw as *mut c_void);
-                    let _ = PostMessageW(target, frame_msg, WPARAM(0), LPARAM(0));
+                    // Coalesce burst FrameArrived signals so the Win32 message queue never floods.
+                    if pending_for_cb
+                        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                    {
+                        let target = HWND(parent_raw as *mut c_void);
+                        let _ = PostMessageW(target, frame_msg, WPARAM(0), LPARAM(0));
+                    }
                     Ok(())
                 },
             );
@@ -408,6 +424,7 @@ impl WgcRenderer {
                 session,
                 _item: item,
                 frame_event_token,
+                frame_pending,
                 src_size,
                 dst_size: (dst_w, dst_h),
             })
@@ -458,12 +475,14 @@ impl WgcRenderer {
     /// Drain and close all queued frames without presenting (used when hidden/minimized
     /// so the WGC frame pool never fills up and stops firing FrameArrived).
     pub fn drain_without_present(&mut self) {
+        self.frame_pending.store(false, Ordering::Release);
         while let Ok(frame) = self.frame_pool.TryGetNextFrame() {
             let _ = frame.Close();
         }
     }
 
     pub fn present_latest_frame(&mut self) -> Option<(i32, i32)> {
+        self.frame_pending.store(false, Ordering::Release);
         // Drain queued frames so the 3-frame pool never stalls; keep only the newest frame.
         let mut latest = self.frame_pool.TryGetNextFrame().ok()?;
         while let Ok(next) = self.frame_pool.TryGetNextFrame() {
@@ -495,8 +514,8 @@ impl WgcRenderer {
 
         unsafe {
             self.blit_with_shader(&src_tex);
-            // Non-blocking Present(0, 0) keeps the Win32 message loop responsive.
-            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0));
+            // Non-blocking DXGI_PRESENT_DO_NOT_WAIT keeps the Win32 UI loop responsive.
+            let _ = self.swap_chain.Present(0, DXGI_PRESENT(0x0000_0008));
         }
         let _ = frame.Close();
         resized_src
@@ -542,9 +561,8 @@ impl WgcRenderer {
         ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
         ctx.Draw(3, 0);
-        // Unbind SRV and flush so WGC can reuse its frame pool texture immediately.
+        // Unbind SRV so WGC can reuse its frame pool texture immediately.
         ctx.PSSetShaderResources(0, Some(&[None]));
-        ctx.Flush();
     }
 }
 
