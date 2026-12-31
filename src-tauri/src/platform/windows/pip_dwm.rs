@@ -11,24 +11,28 @@ use windows::Win32::Graphics::Dwm::{
     DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
-    FillRect, InvalidateRect, LineTo, MoveToEx, SelectObject, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_MEDIUM, FW_NORMAL, OUT_DEFAULT_PRECIS,
-    PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
+    EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, ScreenToClient, SelectObject, SetBkMode,
+    SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_MEDIUM, FW_NORMAL,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_ESCAPE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, IsIconic, IsWindow,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HWND_BOTTOM, HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    WNDCLASSW, WM_APP, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WM_TIMER,
-    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursorPos,
+    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
+    CS_DBLCLKS, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HWND_BOTTOM, HWND_TOPMOST, MF_CHECKED,
+    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
+    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP, WM_CHAR, WM_DESTROY,
+    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING,
+    WM_TIMER, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::platform::windows::filter::{clamp_to_work_area, fit_aspect_ratio};
@@ -42,6 +46,7 @@ const WM_PIP_FRAME: u32 = WM_APP + 43;
 const TIMER_MONITOR_ID: usize = 1;
 const TIMER_WGC_PUMP_ID: usize = 2;
 
+const MENU_INTERACTIVE: u32 = 1000;
 const MENU_FOCUS: u32 = 1001;
 const MENU_RESTORE_BEHIND: u32 = 1002;
 const MENU_COMPACT: u32 = 1003;
@@ -56,12 +61,13 @@ const MENU_CLOSE: u32 = 1009;
 pub enum HeaderHit {
     None,
     Drag,
+    Interactive,
     Focus,
     ResizePreset,
     Close,
 }
 
-/// Pure, unit-tested hit test for the 28px PiP header bar.
+/// Pure, unit-tested hit test for the 28px PiP header bar (4 button slots on the right).
 pub fn hit_test_header(x: i32, y: i32, width: i32) -> HeaderHit {
     if y < 0 || y >= HEADER_HEIGHT || x < 0 || x >= width {
         return HeaderHit::None;
@@ -72,15 +78,55 @@ pub fn hit_test_header(x: i32, y: i32, width: i32) -> HeaderHit {
         HeaderHit::ResizePreset
     } else if x >= width - BTN_WIDTH * 3 {
         HeaderHit::Focus
+    } else if x >= width - BTN_WIDTH * 4 {
+        HeaderHit::Interactive
     } else {
         HeaderHit::Drag
     }
 }
 
-/// Compute the DWM thumbnail destination rectangle below the header bar.
+/// Compute the DWM/WGC video destination rectangle below the header bar.
 pub fn thumbnail_dest_rect(client_w: i32, client_h: i32) -> (i32, i32, i32, i32) {
     let top = HEADER_HEIGHT.min(client_h.max(0));
     (0, top, client_w.max(0), client_h.max(top))
+}
+
+/// Map a click inside the PiP video body (below HEADER_HEIGHT) into source client coordinates.
+pub fn map_pip_to_source_client(
+    pip_x: i32,
+    pip_y: i32,
+    pip_w: i32,
+    pip_h: i32,
+    src_w: i32,
+    src_h: i32,
+) -> Option<(i32, i32)> {
+    let content_h = pip_h - HEADER_HEIGHT;
+    if pip_w <= 0 || content_h <= 0 || src_w <= 0 || src_h <= 0 {
+        return None;
+    }
+    if pip_x < 0 || pip_x >= pip_w || pip_y < HEADER_HEIGHT || pip_y >= pip_h {
+        return None;
+    }
+    let rel_x = pip_x as f64 / pip_w as f64;
+    let rel_y = (pip_y - HEADER_HEIGHT) as f64 / content_h as f64;
+    let sx = (rel_x * src_w as f64).round().clamp(0.0, (src_w - 1) as f64) as i32;
+    let sy = (rel_y * src_h as f64).round().clamp(0.0, (src_h - 1) as f64) as i32;
+    Some((sx, sy))
+}
+
+/// Chromium and Electron apps ignore synthetic background PostMessage mouse clicks when unfocused,
+/// so Interactive Mode briefly activates them to deliver a real mapped click.
+pub fn requires_foreground_click_assist(process_name: &str) -> bool {
+    let lower = process_name.to_lowercase();
+    for needle in [
+        "opera", "chrome", "msedge", "brave", "vivaldi", "arc", "code", "cursor", "codex",
+        "electron",
+    ] {
+        if lower.contains(needle) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +134,7 @@ pub enum PipCommand {
     SetWidth(i32),
     SetOpacity(f64),
     SetLocked(bool),
+    SetInteractive(bool),
     SetVisible(bool),
     FocusSource,
     RestoreBehind,
@@ -118,11 +165,13 @@ struct WindowState {
     source_hwnd: HWND,
     thumb_handle: Option<isize>,
     wgc: Option<WgcRenderer>,
+    process_name: String,
     title: String,
     aspect_ratio: f64,
     last_src_size: (i32, i32),
     opacity: f64,
     locked: bool,
+    interactive: bool,
     visible: bool,
     cmd_rx: mpsc::Receiver<PipCommand>,
     on_event: Arc<dyn Fn(&str, bool) + Send + Sync>,
@@ -136,6 +185,7 @@ thread_local! {
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_dwm_pip_window(
     source_hwnd_raw: isize,
+    process_name: String,
     title: String,
     requested_engine: String,
     initial_width: i32,
@@ -163,8 +213,9 @@ pub fn spawn_dwm_pip_window(
             }
         };
 
-        let class_name = w!("KoDeskDwmPipWindowV2");
+        let class_name = w!("KoDeskDwmPipWindowV3");
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(pip_wnd_proc),
             hInstance: hinstance.into(),
             lpszClassName: class_name,
@@ -172,7 +223,6 @@ pub fn spawn_dwm_pip_window(
         };
         let _ = RegisterClassW(&wc);
 
-        // Omit WS_EX_NOACTIVATE so header buttons, double-click, right-click, and Esc work reliably.
         let ex_style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
         let dest_hwnd = match CreateWindowExW(
             ex_style,
@@ -181,7 +231,7 @@ pub fn spawn_dwm_pip_window(
             WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
             40,
             40,
-            initial_width.max(220),
+            initial_width.max(240),
             240,
             None,
             None,
@@ -268,18 +318,20 @@ pub fn spawn_dwm_pip_window(
         }
 
         let opacity = initial_opacity.clamp(0.3, 1.0);
-
         let using_wgc = wgc_opt.is_some();
+
         STATE.with(|s| {
             *s.borrow_mut() = Some(WindowState {
                 source_hwnd,
                 thumb_handle: thumb_opt,
                 wgc: wgc_opt,
+                process_name,
                 title,
                 aspect_ratio,
                 last_src_size: valid_src,
                 opacity,
                 locked: initial_locked,
+                interactive: false,
                 visible: true,
                 cmd_rx,
                 on_event: on_event.clone(),
@@ -351,7 +403,7 @@ unsafe fn apply_thumbnail(dest_hwnd: HWND, thumb_handle: isize, opacity: f64, vi
 }
 
 unsafe fn resize_to_width(hwnd: HWND, target_w: i32, aspect_ratio: f64) {
-    let w = target_w.clamp(220, 1280);
+    let w = target_w.clamp(240, 1280);
     let h = ((w as f64) * aspect_ratio).round().max(110.0) as i32 + HEADER_HEIGHT;
     let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, w, h, SWP_NOMOVE | SWP_NOACTIVATE);
 }
@@ -365,8 +417,6 @@ unsafe fn focus_source(hwnd: HWND) {
     }
 }
 
-/// Restore a minimized source window *behind* other windows without stealing focus,
-/// so Windows DWM resumes live frame updates immediately.
 unsafe fn restore_source_behind(hwnd: HWND) {
     if IsWindow(hwnd).as_bool() && IsIconic(hwnd).as_bool() {
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -382,6 +432,168 @@ unsafe fn restore_source_behind(hwnd: HWND) {
     }
 }
 
+unsafe fn toggle_interactive(hwnd: HWND) {
+    let next_cb = STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            st.interactive = !st.interactive;
+            Some((st.on_event.clone(), st.interactive))
+        } else {
+            None
+        }
+    });
+    let _ = InvalidateRect(hwnd, None, true);
+    if let Some((cb, val)) = next_cb {
+        cb("interactive", val);
+    }
+}
+
+unsafe fn set_interactive(hwnd: HWND, enabled: bool) {
+    let cb_opt = STATE.with(|s| {
+        if let Some(st) = s.borrow_mut().as_mut() {
+            if st.interactive != enabled {
+                st.interactive = enabled;
+                return Some((st.on_event.clone(), enabled));
+            }
+        }
+        None
+    });
+    let _ = InvalidateRect(hwnd, None, true);
+    if let Some((cb, val)) = cb_opt {
+        cb("interactive", val);
+    }
+}
+
+unsafe fn forward_click_to_source(pip_hwnd: HWND, pip_x: i32, pip_y: i32, is_down: bool) {
+    let info = STATE.with(|s| {
+        s.borrow()
+            .as_ref()
+            .map(|st| (st.source_hwnd, st.process_name.clone()))
+    });
+    let Some((src, proc_name)) = info else {
+        return;
+    };
+    if !IsWindow(src).as_bool() || IsIconic(src).as_bool() {
+        return;
+    }
+
+    let mut pip_rc = RECT::default();
+    let mut src_rc = RECT::default();
+    if GetClientRect(pip_hwnd, &mut pip_rc).is_err() || GetClientRect(src, &mut src_rc).is_err() {
+        return;
+    }
+    let Some((sx, sy)) = map_pip_to_source_client(
+        pip_x,
+        pip_y,
+        pip_rc.right - pip_rc.left,
+        pip_rc.bottom - pip_rc.top,
+        src_rc.right - src_rc.left,
+        src_rc.bottom - src_rc.top,
+    ) else {
+        return;
+    };
+
+    if requires_foreground_click_assist(&proc_name) {
+        if !is_down {
+            return; // click pair sent on WM_LBUTTONDOWN
+        }
+        let mut saved_cursor = POINT::default();
+        let _ = GetCursorPos(&mut saved_cursor);
+        let mut target_pt = POINT { x: sx, y: sy };
+        let _ = ClientToScreen(src, &mut target_pt);
+
+        let _ = SetForegroundWindow(src);
+        let _ = SetCursorPos(target_pt.x, target_pt.y);
+
+        let inputs = [
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: MOUSEEVENTF_LEFTDOWN,
+                        ..Default::default()
+                    },
+                },
+            },
+            INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dwFlags: MOUSEEVENTF_LEFTUP,
+                        ..Default::default()
+                    },
+                },
+            },
+        ];
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let _ = SetCursorPos(saved_cursor.x, saved_cursor.y);
+        let _ = SetWindowPos(
+            pip_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    } else {
+        let lp = LPARAM(((sy & 0xffff) << 16 | (sx & 0xffff)) as isize);
+        let msg = if is_down {
+            WM_LBUTTONDOWN
+        } else {
+            WM_LBUTTONUP
+        };
+        let wp = if is_down { WPARAM(1) } else { WPARAM(0) };
+        let _ = PostMessageW(src, msg, wp, lp);
+    }
+}
+
+unsafe fn forward_wheel_to_source(pip_hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) else {
+        return;
+    };
+    if !IsWindow(src).as_bool() || IsIconic(src).as_bool() {
+        return;
+    }
+
+    let screen_x = (lparam.0 & 0xffff) as i16 as i32;
+    let screen_y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+    let mut pt = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    let _ = ScreenToClient(pip_hwnd, &mut pt);
+
+    let mut pip_rc = RECT::default();
+    let mut src_rc = RECT::default();
+    if GetClientRect(pip_hwnd, &mut pip_rc).is_err() || GetClientRect(src, &mut src_rc).is_err() {
+        return;
+    }
+    let Some((sx, sy)) = map_pip_to_source_client(
+        pt.x,
+        pt.y,
+        pip_rc.right - pip_rc.left,
+        pip_rc.bottom - pip_rc.top,
+        src_rc.right - src_rc.left,
+        src_rc.bottom - src_rc.top,
+    ) else {
+        return;
+    };
+
+    let mut target_pt = POINT { x: sx, y: sy };
+    let _ = ClientToScreen(src, &mut target_pt);
+    let lp = LPARAM(((target_pt.y & 0xffff) << 16 | (target_pt.x & 0xffff)) as isize);
+    let _ = PostMessageW(src, WM_MOUSEWHEEL, wparam, lp);
+}
+
+unsafe fn forward_key_to_source(msg: u32, wparam: WPARAM, lparam: LPARAM) {
+    let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) else {
+        return;
+    };
+    if IsWindow(src).as_bool() && !IsIconic(src).as_bool() {
+        let _ = PostMessageW(src, msg, wparam, lparam);
+    }
+}
+
 unsafe fn paint_pip_window(hwnd: HWND) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
@@ -390,11 +602,19 @@ unsafe fn paint_pip_window(hwnd: HWND) {
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
 
-    let (title, is_min, locked, has_wgc) = STATE.with(|s| {
+    let (title, is_min, locked, interactive, has_wgc) = STATE.with(|s| {
         s.borrow()
             .as_ref()
-            .map(|st| (st.title.clone(), st.last_minimized, st.locked, st.wgc.is_some()))
-            .unwrap_or_else(|| ("PiP".to_string(), false, false, false))
+            .map(|st| {
+                (
+                    st.title.clone(),
+                    st.last_minimized,
+                    st.locked,
+                    st.interactive,
+                    st.wgc.is_some(),
+                )
+            })
+            .unwrap_or_else(|| ("PiP".to_string(), false, false, false, false))
     });
 
     // Only fill header when WGC child surface is active and visible so we never overpaint video.
@@ -408,12 +628,38 @@ unsafe fn paint_pip_window(hwnd: HWND) {
     } else {
         rc
     };
-    let bg_brush = CreateSolidBrush(COLORREF(0x001d1818)); // #18181d in BGR
+    let bg_color = if interactive {
+        COLORREF(0x00ff840a) // Apple System Blue #0A84FF in BGR
+    } else {
+        COLORREF(0x001d1818) // #18181d in BGR
+    };
+    let bg_brush = CreateSolidBrush(bg_color);
     let _ = FillRect(hdc, &fill_rc, bg_brush);
     let _ = DeleteObject(bg_brush);
 
-    // Header subtle bottom divider (#2e2e36 in BGR = 0x00362e2e)
-    let pen = CreatePen(PS_SOLID, 1, COLORREF(0x00362e2e));
+    // If minimized while interactive, paint the body dark instead of blue.
+    if interactive && is_min {
+        let body_rc = RECT {
+            left: 0,
+            top: HEADER_HEIGHT,
+            right: w,
+            bottom: h,
+        };
+        let dark_brush = CreateSolidBrush(COLORREF(0x001d1818));
+        let _ = FillRect(hdc, &body_rc, dark_brush);
+        let _ = DeleteObject(dark_brush);
+    }
+
+    // Header subtle bottom divider
+    let pen = CreatePen(
+        PS_SOLID,
+        1,
+        if interactive {
+            COLORREF(0x00e07000)
+        } else {
+            COLORREF(0x00362e2e)
+        },
+    );
     let old_pen = SelectObject(hdc, pen);
     let _ = MoveToEx(hdc, 0, HEADER_HEIGHT - 1, None);
     let _ = LineTo(hdc, w, HEADER_HEIGHT - 1);
@@ -438,10 +684,11 @@ unsafe fn paint_pip_window(hwnd: HWND) {
     );
     let old_font = SelectObject(hdc, font);
     let _ = SetBkMode(hdc, TRANSPARENT);
-    let _ = SetTextColor(hdc, COLORREF(0x00f5f4f4)); // #f4f4f5
+    let _ = SetTextColor(hdc, COLORREF(0x00ffffff));
 
-    // Title
-    let display_title = if locked {
+    let display_title = if interactive {
+        format!("Interactive · {} (Esc to exit)", title)
+    } else if locked {
         format!("[Locked] {}", title)
     } else {
         title
@@ -450,7 +697,7 @@ unsafe fn paint_pip_window(hwnd: HWND) {
     let mut title_rc = RECT {
         left: 10,
         top: 0,
-        right: (w - BTN_WIDTH * 3 - 6).max(20),
+        right: (w - BTN_WIDTH * 4 - 6).max(20),
         bottom: HEADER_HEIGHT,
     };
     let _ = DrawTextW(
@@ -460,8 +707,29 @@ unsafe fn paint_pip_window(hwnd: HWND) {
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
     );
 
-    // Header buttons: Focus (↗), Size toggle (⊞), Close (×)
-    let _ = SetTextColor(hdc, COLORREF(0x00b4a9a1)); // muted zinc
+    // 4 Header buttons: Interactive (●/◎), Focus (↗), Size toggle (⊞), Close (×)
+    let muted_color = if interactive {
+        COLORREF(0x00ffffff)
+    } else {
+        COLORREF(0x00b4a9a1)
+    };
+    let _ = SetTextColor(hdc, muted_color);
+    let mut btn_int_rc = RECT {
+        left: w - BTN_WIDTH * 4,
+        top: 0,
+        right: w - BTN_WIDTH * 3,
+        bottom: HEADER_HEIGHT,
+    };
+    let mut int_glyph: Vec<u16> = if interactive { "●" } else { "◎" }
+        .encode_utf16()
+        .collect();
+    let _ = DrawTextW(
+        hdc,
+        &mut int_glyph,
+        &mut btn_int_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
     let mut btn_focus_rc = RECT {
         left: w - BTN_WIDTH * 3,
         top: 0,
@@ -490,7 +758,7 @@ unsafe fn paint_pip_window(hwnd: HWND) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    let _ = SetTextColor(hdc, COLORREF(0x00d4d4d8));
+    let _ = SetTextColor(hdc, COLORREF(0x00ffffff));
     let mut btn_close_rc = RECT {
         left: w - BTN_WIDTH,
         top: 0,
@@ -592,6 +860,9 @@ unsafe fn process_commands(hwnd: HWND) {
                 });
                 let _ = InvalidateRect(hwnd, None, true);
             }
+            PipCommand::SetInteractive(enabled) => {
+                set_interactive(hwnd, enabled);
+            }
             PipCommand::SetVisible(visible) => {
                 STATE.with(|s| {
                     if let Some(st) = s.borrow_mut().as_mut() {
@@ -627,13 +898,23 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let (locked, opacity, is_min) = STATE.with(|s| {
+    let (locked, interactive, opacity, is_min) = STATE.with(|s| {
         s.borrow()
             .as_ref()
-            .map(|st| (st.locked, st.opacity, st.last_minimized))
-            .unwrap_or((false, 1.0, false))
+            .map(|st| (st.locked, st.interactive, st.opacity, st.last_minimized))
+            .unwrap_or((false, false, 1.0, false))
     });
 
+    let _ = AppendMenuW(
+        menu,
+        if interactive {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
+        MENU_INTERACTIVE as usize,
+        w!("Interactive Mode (Control Inside)"),
+    );
     if is_min {
         let _ = AppendMenuW(
             menu,
@@ -648,26 +929,42 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = AppendMenuW(menu, MF_STRING, MENU_EXPANDED as usize, w!("Expanded (560px)"));
     let _ = AppendMenuW(
         menu,
-        if locked { MF_STRING | MF_CHECKED } else { MF_STRING },
+        if locked {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
         MENU_LOCK as usize,
         w!("Lock Position"),
     );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(
         menu,
-        if (opacity - 1.0).abs() < 0.05 { MF_STRING | MF_CHECKED } else { MF_STRING },
+        if (opacity - 1.0).abs() < 0.05 {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
         MENU_OPACITY_100 as usize,
         w!("Opacity 100%"),
     );
     let _ = AppendMenuW(
         menu,
-        if (opacity - 0.85).abs() < 0.05 { MF_STRING | MF_CHECKED } else { MF_STRING },
+        if (opacity - 0.85).abs() < 0.05 {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
         MENU_OPACITY_85 as usize,
         w!("Opacity 85%"),
     );
     let _ = AppendMenuW(
         menu,
-        if (opacity - 0.65).abs() < 0.05 { MF_STRING | MF_CHECKED } else { MF_STRING },
+        if (opacity - 0.65).abs() < 0.05 {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
         MENU_OPACITY_65 as usize,
         w!("Opacity 65%"),
     );
@@ -681,6 +978,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let _ = DestroyMenu(menu);
 
     match chosen.0 as u32 {
+        MENU_INTERACTIVE => toggle_interactive(hwnd),
         MENU_RESTORE_BEHIND => {
             if let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) {
                 restore_source_behind(src);
@@ -792,6 +1090,9 @@ unsafe extern "system" fn pip_wnd_proc(
                 HeaderHit::Close => {
                     let _ = DestroyWindow(hwnd);
                 }
+                HeaderHit::Interactive => {
+                    toggle_interactive(hwnd);
+                }
                 HeaderHit::Focus => {
                     if let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) {
                         focus_source(src);
@@ -813,29 +1114,57 @@ unsafe extern "system" fn pip_wnd_proc(
                     });
                     if !locked {
                         let _ = ReleaseCapture();
-                        let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                        let _ = SendMessageW(
+                            hwnd,
+                            WM_NCLBUTTONDOWN,
+                            WPARAM(HTCAPTION as usize),
+                            LPARAM(0),
+                        );
                     }
                 }
                 HeaderHit::None => {
-                    let (is_min, locked, src) = STATE.with(|s| {
+                    let (is_min, locked, interactive, src) = STATE.with(|s| {
                         s.borrow()
                             .as_ref()
-                            .map(|st| (st.last_minimized, st.locked, st.source_hwnd))
-                            .unwrap_or((false, false, HWND::default()))
+                            .map(|st| (st.last_minimized, st.locked, st.interactive, st.source_hwnd))
+                            .unwrap_or((false, false, false, HWND::default()))
                     });
                     if is_min {
                         restore_source_behind(src);
+                    } else if interactive {
+                        forward_click_to_source(hwnd, x, y, true);
                     } else if !locked {
                         let _ = ReleaseCapture();
-                        let _ = SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                        let _ = SendMessageW(
+                            hwnd,
+                            WM_NCLBUTTONDOWN,
+                            WPARAM(HTCAPTION as usize),
+                            LPARAM(0),
+                        );
                     }
                 }
             }
             LRESULT(0)
         }
+        WM_LBUTTONUP => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let interactive =
+                STATE.with(|s| s.borrow().as_ref().map(|st| st.interactive).unwrap_or(false));
+            if interactive && y >= HEADER_HEIGHT {
+                forward_click_to_source(hwnd, x, y, false);
+            }
+            LRESULT(0)
+        }
         WM_LBUTTONDBLCLK => {
-            if let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) {
-                focus_source(src);
+            toggle_interactive(hwnd);
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            let interactive =
+                STATE.with(|s| s.borrow().as_ref().map(|st| st.interactive).unwrap_or(false));
+            if interactive {
+                forward_wheel_to_source(hwnd, wparam, lparam);
             }
             LRESULT(0)
         }
@@ -846,21 +1175,38 @@ unsafe extern "system" fn pip_wnd_proc(
         WM_SIZING => {
             let ar = STATE.with(|s| s.borrow().as_ref().map(|st| st.aspect_ratio).unwrap_or(0.5625));
             let rc = &mut *(lparam.0 as *mut RECT);
-            let w = (rc.right - rc.left).max(220);
+            let w = (rc.right - rc.left).max(240);
             rc.right = rc.left + w;
             rc.bottom = rc.top + ((w as f64) * ar).round().max(110.0) as i32 + HEADER_HEIGHT;
             LRESULT(1)
         }
         WM_KEYDOWN => {
+            let interactive =
+                STATE.with(|s| s.borrow().as_ref().map(|st| st.interactive).unwrap_or(false));
             if wparam.0 == VK_ESCAPE.0 as usize {
-                let _ = DestroyWindow(hwnd);
+                if interactive {
+                    set_interactive(hwnd, false);
+                } else {
+                    let _ = DestroyWindow(hwnd);
+                }
+            } else if interactive {
+                forward_key_to_source(WM_KEYDOWN, wparam, lparam);
+            }
+            LRESULT(0)
+        }
+        WM_KEYUP | WM_CHAR => {
+            let interactive =
+                STATE.with(|s| s.borrow().as_ref().map(|st| st.interactive).unwrap_or(false));
+            if interactive {
+                forward_key_to_source(msg, wparam, lparam);
             }
             LRESULT(0)
         }
         WM_SIZE => {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
-            let (left, top, right, bottom) = thumbnail_dest_rect(rc.right - rc.left, rc.bottom - rc.top);
+            let (left, top, right, bottom) =
+                thumbnail_dest_rect(rc.right - rc.left, rc.bottom - rc.top);
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
                     if let Some(t) = st.thumb_handle {
@@ -903,7 +1249,6 @@ unsafe extern "system" fn pip_wnd_proc(
                             notify_min = Some((st.on_event.clone(), is_min));
                         } else if !is_min {
                             if let Some(t) = st.thumb_handle {
-                                // Recover cleanly after Alt+Tab or source window resize.
                                 if let Ok(sz) = DwmQueryThumbnailSourceSize(t) {
                                     if sz.cx > 200
                                         && sz.cy > 100
@@ -953,11 +1298,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_hit_testing_matches_button_slots() {
+    fn header_hit_testing_matches_four_button_slots() {
         assert_eq!(hit_test_header(10, 10, 420), HeaderHit::Drag);
         assert_eq!(hit_test_header(420 - 10, 10, 420), HeaderHit::Close);
         assert_eq!(hit_test_header(420 - 40, 10, 420), HeaderHit::ResizePreset);
         assert_eq!(hit_test_header(420 - 70, 10, 420), HeaderHit::Focus);
+        assert_eq!(hit_test_header(420 - 98, 10, 420), HeaderHit::Interactive);
         assert_eq!(hit_test_header(10, HEADER_HEIGHT + 5, 420), HeaderHit::None);
     }
 
@@ -965,5 +1311,31 @@ mod tests {
     fn thumbnail_rect_starts_below_header() {
         assert_eq!(thumbnail_dest_rect(420, 264), (0, HEADER_HEIGHT, 420, 264));
         assert_eq!(thumbnail_dest_rect(420, 10), (0, 10, 420, 10));
+    }
+
+    #[test]
+    fn maps_pip_coordinates_to_source_client_accurately() {
+        assert_eq!(
+            map_pip_to_source_client(210, HEADER_HEIGHT + 118, 420, HEADER_HEIGHT + 236, 1920, 1080),
+            Some((960, 540))
+        );
+        assert_eq!(
+            map_pip_to_source_client(0, HEADER_HEIGHT, 420, HEADER_HEIGHT + 236, 1920, 1080),
+            Some((0, 0))
+        );
+        // Header clicks are ignored by video coordinate mapping
+        assert_eq!(
+            map_pip_to_source_client(50, 10, 420, HEADER_HEIGHT + 236, 1920, 1080),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_foreground_click_assist_apps() {
+        assert!(requires_foreground_click_assist("opera.exe"));
+        assert!(requires_foreground_click_assist("chrome.exe"));
+        assert!(requires_foreground_click_assist("Code.exe"));
+        assert!(!requires_foreground_click_assist("notepad.exe"));
+        assert!(!requires_foreground_click_assist("powershell.exe"));
     }
 }

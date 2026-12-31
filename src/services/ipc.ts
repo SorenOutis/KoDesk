@@ -57,6 +57,7 @@ export const ipc = {
     width?: number;
     opacity?: number;
     locked?: boolean;
+    interactive?: boolean;
     visible?: boolean;
   }) => call<PipSessionInfo>('update_pip_session', args),
   focusPipSource: (id: string) => call<void>('focus_pip_source', { id }),

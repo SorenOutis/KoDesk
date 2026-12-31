@@ -93,6 +93,11 @@ async function toggleLock(s: PipSessionInfo) {
   await store.refreshPip();
 }
 
+async function toggleInteractive(s: PipSessionInfo) {
+  await ipc.updatePipSession({ id: s.id, interactive: !s.interactive });
+  await store.refreshPip();
+}
+
 async function setOpacity(s: PipSessionInfo, opacity: number) {
   await ipc.updatePipSession({ id: s.id, opacity });
   await store.refreshPip();
@@ -200,6 +205,13 @@ async function stopAll() {
           </div>
 
           <div class="mt-3 flex flex-wrap items-center gap-1.5">
+            <button
+              class="btn px-2 py-1 text-xs"
+              :class="s.interactive ? 'btn-primary' : ''"
+              @click="toggleInteractive(s)"
+            >
+              <span>{{ s.interactive ? 'Interactive' : 'Interact' }}</span>
+            </button>
             <button class="btn px-2 py-1 text-xs" @click="focusPip(s.id)">
               <ExternalLink :size="12" />
               <span>Focus</span>

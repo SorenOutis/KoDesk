@@ -46,6 +46,7 @@ export interface PipSessionInfo {
   height: number;
   opacity: number;
   locked: boolean;
+  interactive: boolean;
   visible: boolean;
   isMinimized: boolean;
   fallbackReason?: string | null;

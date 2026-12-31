@@ -20,6 +20,7 @@ pub struct PipSessionInfo {
     pub height: i32,
     pub opacity: f64,
     pub locked: bool,
+    pub interactive: bool,
     pub visible: bool,
     pub is_minimized: bool,
     pub fallback_reason: Option<String>,
@@ -97,6 +98,14 @@ impl PipSessionManager {
                             false
                         }
                     }
+                    "interactive" => {
+                        if let Some(entry) = map.get_mut(&id_clone) {
+                            entry.info.interactive = val;
+                            true
+                        } else {
+                            false
+                        }
+                    }
                     _ => false,
                 }
             };
@@ -120,6 +129,7 @@ impl PipSessionManager {
         let (handle, actual_w, actual_h, is_min, active_engine, fallback_reason) =
             spawn_dwm_pip_window(
                 source_hwnd,
+                process_name.clone(),
                 title.clone(),
                 resolved_engine,
                 width,
@@ -139,6 +149,7 @@ impl PipSessionManager {
             height: actual_h,
             opacity: opacity.clamp(0.3, 1.0),
             locked,
+            interactive: false,
             visible: true,
             is_minimized: is_min,
             fallback_reason,
@@ -162,6 +173,7 @@ impl PipSessionManager {
         width: Option<i32>,
         opacity: Option<f64>,
         locked: Option<bool>,
+        interactive: Option<bool>,
         visible: Option<bool>,
     ) -> Result<PipSessionInfo, String> {
         let updated = {
@@ -170,7 +182,7 @@ impl PipSessionManager {
                 .get_mut(id)
                 .ok_or_else(|| "PiP session not found.".to_string())?;
             if let Some(w) = width {
-                entry.info.width = w.clamp(200, 1280);
+                entry.info.width = w.clamp(240, 1280);
                 let _ = entry.handle.send(PipCommand::SetWidth(entry.info.width));
             }
             if let Some(op) = opacity {
@@ -180,6 +192,10 @@ impl PipSessionManager {
             if let Some(l) = locked {
                 entry.info.locked = l;
                 let _ = entry.handle.send(PipCommand::SetLocked(l));
+            }
+            if let Some(i) = interactive {
+                entry.info.interactive = i;
+                let _ = entry.handle.send(PipCommand::SetInteractive(i));
             }
             if let Some(v) = visible {
                 entry.info.visible = v;
