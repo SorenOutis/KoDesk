@@ -119,6 +119,7 @@ pub fn run() {
             commands::update_launcher_shortcut,
             commands::show_launcher,
             commands::close_launcher,
+            commands::set_launcher_layout,
             commands::list_widget_instances,
             commands::get_widget_instance,
             commands::create_widget_instance,

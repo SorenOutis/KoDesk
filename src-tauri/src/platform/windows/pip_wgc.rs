@@ -39,7 +39,7 @@ use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemIntero
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, PostMessageW, RegisterClassW, SetWindowPos,
     ShowWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WNDCLASSW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_DISABLED, WS_VISIBLE,
+    WS_CLIPSIBLINGS, WS_DISABLED,
 };
 
 use crate::platform::traits::PipCapabilities;
@@ -242,11 +242,12 @@ impl WgcRenderer {
             let _ = RegisterClassW(&wc);
 
             // WS_DISABLED ensures clicks/drags/double-clicks pass straight through to the parent PiP HWND.
+            // Keep hidden until the first frame is presented so users never see an uninitialized surface.
             let child_hwnd = CreateWindowExW(
                 Default::default(),
                 class_name,
                 w!("KoDesk WGC Surface"),
-                WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_DISABLED,
+                WS_CHILD | WS_CLIPSIBLINGS | WS_DISABLED,
                 x,
                 y,
                 dst_w as i32,
@@ -435,6 +436,10 @@ impl WgcRenderer {
         (self.src_size.Width, self.src_size.Height)
     }
 
+    pub fn child_hwnd(&self) -> HWND {
+        self.child_hwnd
+    }
+
     pub fn set_visible(&self, visible: bool) {
         unsafe {
             let _ = ShowWindow(self.child_hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
@@ -481,7 +486,7 @@ impl WgcRenderer {
         }
     }
 
-    pub fn present_latest_frame(&mut self) -> Option<(i32, i32)> {
+    pub fn present_latest_frame(&mut self) -> Option<Option<(i32, i32)>> {
         self.frame_pending.store(false, Ordering::Release);
         // Drain queued frames so the 3-frame pool never stalls; keep only the newest frame.
         let mut latest = self.frame_pool.TryGetNextFrame().ok()?;
@@ -518,7 +523,7 @@ impl WgcRenderer {
             let _ = self.swap_chain.Present(0, DXGI_PRESENT(0x0000_0008));
         }
         let _ = frame.Close();
-        resized_src
+        Some(resized_src)
     }
 
     unsafe fn blit_with_shader(&mut self, src_tex: &ID3D11Texture2D) {

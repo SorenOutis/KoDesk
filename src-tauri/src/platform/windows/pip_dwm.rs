@@ -4,35 +4,35 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DwmQueryThumbnailSourceSize, DwmRegisterThumbnail, DwmUnregisterThumbnail,
-    DwmUpdateThumbnailProperties, DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY,
-    DWM_TNP_RECTDESTINATION, DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
+    DwmGetWindowAttribute, DwmQueryThumbnailSourceSize, DwmRegisterThumbnail,
+    DwmUnregisterThumbnail, DwmUpdateThumbnailProperties, DWMWA_EXTENDED_FRAME_BOUNDS,
+    DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION,
+    DWM_TNP_SOURCECLIENTAREAONLY, DWM_TNP_VISIBLE,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, ClientToScreen, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW,
-    EndPaint, FillRect, InvalidateRect, LineTo, MoveToEx, ScreenToClient, SelectObject, SetBkMode,
+    BeginPaint, CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint,
+    FillRect, InvalidateRect, LineTo, MoveToEx, ScreenToClient, SelectObject, SetBkMode,
     SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_MEDIUM, FW_NORMAL,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
+    DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_MEDIUM,
+    FW_NORMAL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN,
-    MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_ESCAPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, ReleaseCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetClientRect, GetCursorPos, GetMessageW, GetWindowRect, IsIconic, IsWindow,
-    KillTimer, PostMessageW, PostQuitMessage, RegisterClassW, SendMessageW, SetCursorPos,
-    SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, TrackPopupMenu, TranslateMessage,
-    CS_DBLCLKS, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HWND_BOTTOM, HWND_TOPMOST, MF_CHECKED,
-    MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE,
-    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP, WM_CHAR, WM_DESTROY,
-    WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING,
-    WM_TIMER, WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    DispatchMessageW, EnumChildWindows, GetClassNameW, GetClientRect, GetCursorPos,
+    GetGUIThreadInfo, GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic,
+    IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, GUITHREADINFO, HTBOTTOMRIGHT, HTCAPTION,
+    HTCLIENT, HWND_BOTTOM, HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON, WNDCLASSW, WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
+    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WM_TIMER,
+    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::platform::windows::filter::{clamp_to_work_area, fit_aspect_ratio};
@@ -114,8 +114,37 @@ pub fn map_pip_to_source_client(
     Some((sx, sy))
 }
 
+/// Pure check deciding whether the WGC child surface should be visible.
+pub fn should_show_wgc_surface(visible: bool, is_minimized: bool, has_first_frame: bool) -> bool {
+    visible && !is_minimized && has_first_frame
+}
+
+/// Map a click inside the PiP video body into screen coordinates within the captured source rect.
+#[allow(clippy::too_many_arguments)]
+pub fn map_pip_to_screen_point(
+    pip_x: i32,
+    pip_y: i32,
+    pip_w: i32,
+    pip_h: i32,
+    src_left: i32,
+    src_top: i32,
+    src_right: i32,
+    src_bottom: i32,
+) -> Option<(i32, i32)> {
+    let (ox, oy) = map_pip_to_source_client(
+        pip_x,
+        pip_y,
+        pip_w,
+        pip_h,
+        src_right - src_left,
+        src_bottom - src_top,
+    )?;
+    Some((src_left + ox, src_top + oy))
+}
+
 /// Chromium and Electron apps ignore synthetic background PostMessage mouse clicks when unfocused,
 /// so Interactive Mode briefly activates them to deliver a real mapped click.
+#[allow(dead_code)]
 pub fn requires_foreground_click_assist(process_name: &str) -> bool {
     let lower = process_name.to_lowercase();
     for needle in [
@@ -165,6 +194,7 @@ struct WindowState {
     source_hwnd: HWND,
     thumb_handle: Option<isize>,
     wgc: Option<WgcRenderer>,
+    #[allow(dead_code)]
     process_name: String,
     title: String,
     aspect_ratio: f64,
@@ -176,6 +206,8 @@ struct WindowState {
     cmd_rx: mpsc::Receiver<PipCommand>,
     on_event: Arc<dyn Fn(&str, bool) + Send + Sync>,
     last_minimized: bool,
+    has_first_frame: bool,
+    pending_bury_after_restore: bool,
 }
 
 thread_local! {
@@ -312,9 +344,10 @@ pub fn spawn_dwm_pip_window(
         let (px, py) = clamp_to_work_area(default_x, default_y, pip_w, pip_h, wl, wt, wr, wb);
         let _ = SetWindowPos(dest_hwnd, HWND_TOPMOST, px, py, pip_w, pip_h, SWP_NOACTIVATE);
 
+        let has_first_frame = wgc_opt.is_none();
         if let Some(ref mut wgc) = wgc_opt {
             wgc.resize(0, HEADER_HEIGHT, content_w, content_h);
-            wgc.set_visible(!is_min);
+            wgc.set_visible(false);
         }
 
         let opacity = initial_opacity.clamp(0.3, 1.0);
@@ -336,8 +369,23 @@ pub fn spawn_dwm_pip_window(
                 cmd_rx,
                 on_event: on_event.clone(),
                 last_minimized: is_min,
+                has_first_frame,
+                pending_bury_after_restore: is_min,
             });
         });
+
+        if is_min {
+            restore_source_behind(source_hwnd);
+            let _ = SetWindowPos(
+                dest_hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
 
         if let Some(t) = thumb_opt {
             apply_thumbnail(dest_hwnd, t, opacity, !is_min);
@@ -411,7 +459,7 @@ unsafe fn resize_to_width(hwnd: HWND, target_w: i32, aspect_ratio: f64) {
 unsafe fn focus_source(hwnd: HWND) {
     if IsWindow(hwnd).as_bool() {
         if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = ShowWindowAsync(hwnd, SW_RESTORE);
         }
         let _ = SetForegroundWindow(hwnd);
     }
@@ -419,7 +467,7 @@ unsafe fn focus_source(hwnd: HWND) {
 
 unsafe fn restore_source_behind(hwnd: HWND) {
     if IsWindow(hwnd).as_bool() && IsIconic(hwnd).as_bool() {
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
         let _ = SetWindowPos(
             hwnd,
             HWND_BOTTOM,
@@ -434,13 +482,17 @@ unsafe fn restore_source_behind(hwnd: HWND) {
 
 unsafe fn toggle_interactive(hwnd: HWND) {
     let next_cb = STATE.with(|s| {
-        if let Some(st) = s.borrow_mut().as_mut() {
-            st.interactive = !st.interactive;
-            Some((st.on_event.clone(), st.interactive))
-        } else {
-            None
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.interactive = !st.interactive;
+                return Some((st.on_event.clone(), st.interactive));
+            }
         }
+        None
     });
+    if let Some((_, true)) = next_cb {
+        let _ = SetForegroundWindow(hwnd);
+    }
     let _ = InvalidateRect(hwnd, None, true);
     if let Some((cb, val)) = next_cb {
         cb("interactive", val);
@@ -449,27 +501,146 @@ unsafe fn toggle_interactive(hwnd: HWND) {
 
 unsafe fn set_interactive(hwnd: HWND, enabled: bool) {
     let cb_opt = STATE.with(|s| {
-        if let Some(st) = s.borrow_mut().as_mut() {
-            if st.interactive != enabled {
-                st.interactive = enabled;
-                return Some((st.on_event.clone(), enabled));
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                if st.interactive != enabled {
+                    st.interactive = enabled;
+                    return Some((st.on_event.clone(), enabled));
+                }
             }
         }
         None
     });
+    if let Some((_, true)) = cb_opt {
+        let _ = SetForegroundWindow(hwnd);
+    }
     let _ = InvalidateRect(hwnd, None, true);
     if let Some((cb, val)) = cb_opt {
         cb("interactive", val);
     }
 }
 
+unsafe fn source_capture_rect(src: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    if DwmGetWindowAttribute(
+        src,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        &mut rect as *mut RECT as *mut c_void,
+        std::mem::size_of::<RECT>() as u32,
+    )
+    .is_ok()
+        && rect.right > rect.left
+        && rect.bottom > rect.top
+    {
+        return Some(rect);
+    }
+    if GetWindowRect(src, &mut rect).is_ok() && rect.right > rect.left && rect.bottom > rect.top {
+        return Some(rect);
+    }
+    None
+}
+
+unsafe fn window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = GetClassNameW(hwnd, &mut buf);
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+struct ChildHitSearch {
+    pt: POINT,
+    prefer_chrome_render_host: bool,
+    best: Option<(HWND, i64)>,
+    chrome_render_host: Option<HWND>,
+}
+
+unsafe extern "system" fn enum_child_hit_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let search = &mut *(lparam.0 as *mut ChildHitSearch);
+    if !IsWindowVisible(hwnd).as_bool() || !IsWindowEnabled(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_err() {
+        return BOOL(1);
+    }
+    let pt = search.pt;
+    if pt.x < rc.left || pt.x >= rc.right || pt.y < rc.top || pt.y >= rc.bottom {
+        return BOOL(1);
+    }
+
+    let cls = window_class_name(hwnd);
+    if cls == "Chrome_RenderWidgetHostHWND" {
+        if search.prefer_chrome_render_host {
+            search.chrome_render_host = Some(hwnd);
+            return BOOL(0);
+        }
+        // Chrome_RenderWidgetHostHWND is HTTRANSPARENT for clicks and drops WM_LBUTTONDOWN;
+        // skipping it lets clicks route to Chrome_WidgetWin_1 (the root window).
+        return BOOL(1);
+    }
+
+    let area = (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64;
+    if search.best.map_or(true, |(_, best_area)| area < best_area) {
+        search.best = Some((hwnd, area));
+    }
+    BOOL(1)
+}
+
+unsafe fn resolve_child_hwnd_at_screen_pt(
+    root: HWND,
+    screen_pt: POINT,
+    prefer_chrome_render_host: bool,
+) -> HWND {
+    let mut search = ChildHitSearch {
+        pt: screen_pt,
+        prefer_chrome_render_host,
+        best: None,
+        chrome_render_host: None,
+    };
+    let _ = EnumChildWindows(
+        root,
+        Some(enum_child_hit_proc),
+        LPARAM(&mut search as *mut ChildHitSearch as isize),
+    );
+    if prefer_chrome_render_host {
+        if let Some(rwh) = search.chrome_render_host {
+            return rwh;
+        }
+    }
+    search.best.map(|(h, _)| h).unwrap_or(root)
+}
+
+unsafe fn resolve_keyboard_target_hwnd(root: HWND) -> HWND {
+    let tid = GetWindowThreadProcessId(root, None);
+    if tid != 0 {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut info).is_ok() {
+            let focus = info.hwndFocus;
+            if !focus.is_invalid()
+                && IsWindow(focus).as_bool()
+                && (focus == root || IsChild(root, focus).as_bool())
+            {
+                if window_class_name(focus) == "Chrome_RenderWidgetHostHWND" {
+                    return root;
+                }
+                return focus;
+            }
+        }
+    }
+    root
+}
+
 unsafe fn forward_click_to_source(pip_hwnd: HWND, pip_x: i32, pip_y: i32, is_down: bool) {
-    let info = STATE.with(|s| {
-        s.borrow()
-            .as_ref()
-            .map(|st| (st.source_hwnd, st.process_name.clone()))
-    });
-    let Some((src, proc_name)) = info else {
+    let Some(src) = STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
+    }) else {
         return;
     };
     if !IsWindow(src).as_bool() || IsIconic(src).as_bool() {
@@ -477,78 +648,48 @@ unsafe fn forward_click_to_source(pip_hwnd: HWND, pip_x: i32, pip_y: i32, is_dow
     }
 
     let mut pip_rc = RECT::default();
-    let mut src_rc = RECT::default();
-    if GetClientRect(pip_hwnd, &mut pip_rc).is_err() || GetClientRect(src, &mut src_rc).is_err() {
+    if GetClientRect(pip_hwnd, &mut pip_rc).is_err() {
         return;
     }
-    let Some((sx, sy)) = map_pip_to_source_client(
+    let Some(src_rc) = source_capture_rect(src) else {
+        return;
+    };
+    let Some((screen_x, screen_y)) = map_pip_to_screen_point(
         pip_x,
         pip_y,
         pip_rc.right - pip_rc.left,
         pip_rc.bottom - pip_rc.top,
-        src_rc.right - src_rc.left,
-        src_rc.bottom - src_rc.top,
+        src_rc.left,
+        src_rc.top,
+        src_rc.right,
+        src_rc.bottom,
     ) else {
         return;
     };
 
-    if requires_foreground_click_assist(&proc_name) {
-        if !is_down {
-            return; // click pair sent on WM_LBUTTONDOWN
-        }
-        let mut saved_cursor = POINT::default();
-        let _ = GetCursorPos(&mut saved_cursor);
-        let mut target_pt = POINT { x: sx, y: sy };
-        let _ = ClientToScreen(src, &mut target_pt);
+    let target_screen_pt = POINT {
+        x: screen_x,
+        y: screen_y,
+    };
+    let target_hwnd = resolve_child_hwnd_at_screen_pt(src, target_screen_pt, false);
+    let mut client_pt = target_screen_pt;
+    let _ = ScreenToClient(target_hwnd, &mut client_pt);
 
-        let _ = SetForegroundWindow(src);
-        let _ = SetCursorPos(target_pt.x, target_pt.y);
-
-        let inputs = [
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dwFlags: MOUSEEVENTF_LEFTDOWN,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dwFlags: MOUSEEVENTF_LEFTUP,
-                        ..Default::default()
-                    },
-                },
-            },
-        ];
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        let _ = SetCursorPos(saved_cursor.x, saved_cursor.y);
-        let _ = SetWindowPos(
-            pip_hwnd,
-            HWND_TOPMOST,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-        );
+    let lp = LPARAM(((client_pt.y & 0xffff) << 16 | (client_pt.x & 0xffff)) as isize);
+    if is_down {
+        let _ = PostMessageW(target_hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
+        let _ = PostMessageW(target_hwnd, WM_LBUTTONDOWN, WPARAM(1), lp);
     } else {
-        let lp = LPARAM(((sy & 0xffff) << 16 | (sx & 0xffff)) as isize);
-        let msg = if is_down {
-            WM_LBUTTONDOWN
-        } else {
-            WM_LBUTTONUP
-        };
-        let wp = if is_down { WPARAM(1) } else { WPARAM(0) };
-        let _ = PostMessageW(src, msg, wp, lp);
+        let _ = PostMessageW(target_hwnd, WM_LBUTTONUP, WPARAM(0), lp);
     }
 }
 
 unsafe fn forward_wheel_to_source(pip_hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
-    let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) else {
+    let Some(src) = STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
+    }) else {
         return;
     };
     if !IsWindow(src).as_bool() || IsIconic(src).as_bool() {
@@ -564,33 +705,45 @@ unsafe fn forward_wheel_to_source(pip_hwnd: HWND, wparam: WPARAM, lparam: LPARAM
     let _ = ScreenToClient(pip_hwnd, &mut pt);
 
     let mut pip_rc = RECT::default();
-    let mut src_rc = RECT::default();
-    if GetClientRect(pip_hwnd, &mut pip_rc).is_err() || GetClientRect(src, &mut src_rc).is_err() {
+    if GetClientRect(pip_hwnd, &mut pip_rc).is_err() {
         return;
     }
-    let Some((sx, sy)) = map_pip_to_source_client(
+    let Some(src_rc) = source_capture_rect(src) else {
+        return;
+    };
+    let Some((target_x, target_y)) = map_pip_to_screen_point(
         pt.x,
         pt.y,
         pip_rc.right - pip_rc.left,
         pip_rc.bottom - pip_rc.top,
-        src_rc.right - src_rc.left,
-        src_rc.bottom - src_rc.top,
+        src_rc.left,
+        src_rc.top,
+        src_rc.right,
+        src_rc.bottom,
     ) else {
         return;
     };
 
-    let mut target_pt = POINT { x: sx, y: sy };
-    let _ = ClientToScreen(src, &mut target_pt);
-    let lp = LPARAM(((target_pt.y & 0xffff) << 16 | (target_pt.x & 0xffff)) as isize);
-    let _ = PostMessageW(src, WM_MOUSEWHEEL, wparam, lp);
+    let target_screen_pt = POINT {
+        x: target_x,
+        y: target_y,
+    };
+    let target_hwnd = resolve_child_hwnd_at_screen_pt(src, target_screen_pt, true);
+    let lp = LPARAM(((target_screen_pt.y & 0xffff) << 16 | (target_screen_pt.x & 0xffff)) as isize);
+    let _ = PostMessageW(target_hwnd, WM_MOUSEWHEEL, wparam, lp);
 }
 
 unsafe fn forward_key_to_source(msg: u32, wparam: WPARAM, lparam: LPARAM) {
-    let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) else {
+    let Some(src) = STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
+    }) else {
         return;
     };
     if IsWindow(src).as_bool() && !IsIconic(src).as_bool() {
-        let _ = PostMessageW(src, msg, wparam, lparam);
+        let target_hwnd = resolve_keyboard_target_hwnd(src);
+        let _ = PostMessageW(target_hwnd, msg, wparam, lparam);
     }
 }
 
@@ -602,23 +755,26 @@ unsafe fn paint_pip_window(hwnd: HWND) {
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
 
-    let (title, is_min, locked, interactive, has_wgc) = STATE.with(|s| {
-        s.borrow()
-            .as_ref()
-            .map(|st| {
-                (
-                    st.title.clone(),
-                    st.last_minimized,
-                    st.locked,
-                    st.interactive,
-                    st.wgc.is_some(),
-                )
+    let (title, is_min, locked, interactive, has_wgc, has_first_frame) = STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|st| {
+                    (
+                        st.title.clone(),
+                        st.last_minimized,
+                        st.locked,
+                        st.interactive,
+                        st.wgc.is_some(),
+                        st.has_first_frame,
+                    )
+                })
             })
-            .unwrap_or_else(|| ("PiP".to_string(), false, false, false, false))
+            .unwrap_or_else(|| ("PiP".to_string(), false, false, false, false, true))
     });
 
-    // Only fill header when WGC child surface is active and visible so we never overpaint video.
-    let fill_rc = if has_wgc && !is_min {
+    // Only fill header when WGC child surface is active, unminimized, and has presented a frame.
+    let fill_rc = if has_wgc && !is_min && has_first_frame {
         RECT {
             left: 0,
             top: 0,
@@ -637,8 +793,8 @@ unsafe fn paint_pip_window(hwnd: HWND) {
     let _ = FillRect(hdc, &fill_rc, bg_brush);
     let _ = DeleteObject(bg_brush);
 
-    // If minimized while interactive, paint the body dark instead of blue.
-    if interactive && is_min {
+    // If minimized or waiting for first frame while interactive, paint the body dark instead of blue.
+    if interactive && (is_min || (has_wgc && !has_first_frame)) {
         let body_rc = RECT {
             left: 0,
             top: HEADER_HEIGHT,
@@ -704,7 +860,7 @@ unsafe fn paint_pip_window(hwnd: HWND) {
         hdc,
         &mut title_utf16,
         &mut title_rc,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
     // 4 Header buttons: Interactive (●/◎), Focus (↗), Size toggle (⊞), Close (×)
@@ -773,8 +929,8 @@ unsafe fn paint_pip_window(hwnd: HWND) {
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
 
-    // Minimized state overlay card
-    if is_min && h > HEADER_HEIGHT + 24 {
+    // Minimized / waiting-for-frames state overlay card
+    if (is_min || (has_wgc && !has_first_frame)) && h > HEADER_HEIGHT + 24 {
         let _ = SelectObject(hdc, old_font);
         let _ = DeleteObject(font);
 
@@ -802,11 +958,18 @@ unsafe fn paint_pip_window(hwnd: HWND) {
             right: (w - 16).max(32),
             bottom: (h - 12).max(HEADER_HEIGHT + 40),
         };
-        let mut msg_text: Vec<u16> =
+        let overlay = if is_min {
             "Source window is minimized\nClick here to restore behind & resume live"
-                .encode_utf16()
-                .collect();
-        let _ = DrawTextW(hdc, &mut msg_text, &mut msg_rc, DT_CENTER | DT_WORDBREAK);
+        } else {
+            "Waiting for live frames...\nSource window may be occluded"
+        };
+        let mut msg_text: Vec<u16> = overlay.encode_utf16().collect();
+        let _ = DrawTextW(
+            hdc,
+            &mut msg_text,
+            &mut msg_rc,
+            DT_CENTER | DT_WORDBREAK | DT_NOPREFIX,
+        );
         let _ = SelectObject(hdc, prev);
         let _ = DeleteObject(body_font);
     } else {
@@ -819,43 +982,52 @@ unsafe fn paint_pip_window(hwnd: HWND) {
 
 unsafe fn process_commands(hwnd: HWND) {
     let cmds: Vec<PipCommand> = STATE.with(|s| {
-        if let Some(st) = s.borrow().as_ref() {
-            let mut list = Vec::new();
-            while let Ok(c) = st.cmd_rx.try_recv() {
-                list.push(c);
+        if let Ok(guard) = s.try_borrow() {
+            if let Some(st) = guard.as_ref() {
+                let mut list = Vec::new();
+                while let Ok(c) = st.cmd_rx.try_recv() {
+                    list.push(c);
+                }
+                return list;
             }
-            list
-        } else {
-            Vec::new()
         }
+        Vec::new()
     });
 
     for cmd in cmds {
         match cmd {
             PipCommand::SetWidth(w) => {
                 let ar = STATE.with(|s| {
-                    s.borrow()
-                        .as_ref()
-                        .map(|st| st.aspect_ratio)
+                    s.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|st| st.aspect_ratio))
                         .unwrap_or(0.5625)
                 });
                 resize_to_width(hwnd, w, ar);
             }
             PipCommand::SetOpacity(op) => {
                 let clamped = op.clamp(0.3, 1.0);
-                STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        st.opacity = clamped;
-                        if let Some(t) = st.thumb_handle {
-                            apply_thumbnail(hwnd, t, st.opacity, st.visible && !st.last_minimized);
+                let thumb_info = STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            st.opacity = clamped;
+                            return st
+                                .thumb_handle
+                                .map(|t| (t, st.opacity, st.visible && !st.last_minimized));
                         }
                     }
+                    None
                 });
+                if let Some((t, opacity, show)) = thumb_info {
+                    apply_thumbnail(hwnd, t, opacity, show);
+                }
             }
             PipCommand::SetLocked(locked) => {
                 STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        st.locked = locked;
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            st.locked = locked;
+                        }
                     }
                 });
                 let _ = InvalidateRect(hwnd, None, true);
@@ -864,26 +1036,53 @@ unsafe fn process_commands(hwnd: HWND) {
                 set_interactive(hwnd, enabled);
             }
             PipCommand::SetVisible(visible) => {
-                STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        st.visible = visible;
-                        if let Some(t) = st.thumb_handle {
-                            apply_thumbnail(hwnd, t, st.opacity, visible && !st.last_minimized);
-                        }
-                        if let Some(ref wgc) = st.wgc {
-                            wgc.set_visible(visible && !st.last_minimized);
+                let info = STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            st.visible = visible;
+                            return Some((
+                                st.thumb_handle,
+                                st.opacity,
+                                visible && !st.last_minimized,
+                                st.wgc.as_ref().map(|w| w.child_hwnd()),
+                                should_show_wgc_surface(
+                                    visible,
+                                    st.last_minimized,
+                                    st.has_first_frame,
+                                ),
+                            ));
                         }
                     }
+                    None
                 });
+                if let Some((thumb_opt, opacity, show_thumb, wgc_hwnd_opt, show_wgc)) = info {
+                    if let Some(t) = thumb_opt {
+                        apply_thumbnail(hwnd, t, opacity, show_thumb);
+                    }
+                    if let Some(child_hwnd) = wgc_hwnd_opt {
+                        let _ = ShowWindow(
+                            child_hwnd,
+                            if show_wgc { SW_SHOWNA } else { SW_HIDE },
+                        );
+                    }
+                }
                 let _ = ShowWindow(hwnd, if visible { SW_SHOWNOACTIVATE } else { SW_HIDE });
             }
             PipCommand::FocusSource => {
-                if let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) {
+                if let Some(src) = STATE.with(|s| {
+                    s.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
+                }) {
                     focus_source(src);
                 }
             }
             PipCommand::RestoreBehind => {
-                if let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) {
+                if let Some(src) = STATE.with(|s| {
+                    s.try_borrow()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
+                }) {
                     restore_source_behind(src);
                 }
             }
@@ -899,9 +1098,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
         return;
     };
     let (locked, interactive, opacity, is_min) = STATE.with(|s| {
-        s.borrow()
-            .as_ref()
-            .map(|st| (st.locked, st.interactive, st.opacity, st.last_minimized))
+        s.try_borrow()
+            .ok()
+            .and_then(|g| {
+                g.as_ref()
+                    .map(|st| (st.locked, st.interactive, st.opacity, st.last_minimized))
+            })
             .unwrap_or((false, false, 1.0, false))
     });
 
@@ -980,27 +1182,47 @@ unsafe fn show_context_menu(hwnd: HWND) {
     match chosen.0 as u32 {
         MENU_INTERACTIVE => toggle_interactive(hwnd),
         MENU_RESTORE_BEHIND => {
-            if let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) {
+            if let Some(src) = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
+            }) {
                 restore_source_behind(src);
             }
         }
         MENU_FOCUS => {
-            if let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) {
+            if let Some(src) = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
+            }) {
                 focus_source(src);
             }
         }
         MENU_COMPACT => {
-            let ar = STATE.with(|s| s.borrow().as_ref().map(|st| st.aspect_ratio).unwrap_or(0.5625));
+            let ar = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.aspect_ratio))
+                    .unwrap_or(0.5625)
+            });
             resize_to_width(hwnd, 320, ar);
         }
         MENU_EXPANDED => {
-            let ar = STATE.with(|s| s.borrow().as_ref().map(|st| st.aspect_ratio).unwrap_or(0.5625));
+            let ar = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.aspect_ratio))
+                    .unwrap_or(0.5625)
+            });
             resize_to_width(hwnd, 560, ar);
         }
         MENU_LOCK => {
             STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    st.locked = !st.locked;
+                if let Ok(mut guard) = s.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.locked = !st.locked;
+                    }
                 }
             });
             let _ = InvalidateRect(hwnd, None, true);
@@ -1011,14 +1233,20 @@ unsafe fn show_context_menu(hwnd: HWND) {
                 MENU_OPACITY_65 => 0.65,
                 _ => 1.0,
             };
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    st.opacity = op;
-                    if let Some(t) = st.thumb_handle {
-                        apply_thumbnail(hwnd, t, st.opacity, st.visible && !st.last_minimized);
+            let thumb_info = STATE.with(|s| {
+                if let Ok(mut guard) = s.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.opacity = op;
+                        return st
+                            .thumb_handle
+                            .map(|t| (t, st.opacity, st.visible && !st.last_minimized));
                     }
                 }
+                None
             });
+            if let Some((t, opacity, show)) = thumb_info {
+                apply_thumbnail(hwnd, t, opacity, show);
+            }
         }
         MENU_CLOSE => {
             let _ = DestroyWindow(hwnd);
@@ -1027,23 +1255,62 @@ unsafe fn show_context_menu(hwnd: HWND) {
     }
 }
 
-unsafe fn pump_wgc_frame() {
+unsafe fn pump_wgc_frame(hwnd: HWND) {
+    let taken = STATE.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                if let Some(wgc) = st.wgc.take() {
+                    return Some((wgc, st.visible, st.last_minimized, st.has_first_frame));
+                }
+            }
+        }
+        None
+    });
+    let Some((mut wgc, visible, is_min, had_first_frame)) = taken else {
+        return;
+    };
+
+    let present_res = if visible && !is_min {
+        wgc.present_latest_frame()
+    } else {
+        wgc.drain_without_present();
+        None
+    };
+
+    let child_hwnd = wgc.child_hwnd();
+    let mut show_surface_now = false;
+
     STATE.with(|s| {
-        if let Some(st) = s.borrow_mut().as_mut() {
-            if let Some(ref mut wgc) = st.wgc {
-                if st.visible && !st.last_minimized {
-                    if let Some((nw, nh)) = wgc.present_latest_frame() {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                if let Some(resized_opt) = present_res {
+                    if let Some((nw, nh)) = resized_opt {
                         if nw > 200 && nh > 100 {
                             st.last_src_size = (nw, nh);
                             st.aspect_ratio = nh as f64 / nw as f64;
                         }
                     }
-                } else {
-                    wgc.drain_without_present();
+                    if !had_first_frame {
+                        st.has_first_frame = true;
+                        show_surface_now = should_show_wgc_surface(
+                            st.visible,
+                            st.last_minimized,
+                            st.has_first_frame,
+                        );
+                    }
                 }
+                st.wgc = Some(wgc);
+                return;
             }
         }
+        // State is gone (window destroyed mid-frame); drop wgc cleanly outside borrow.
+        drop(wgc);
     });
+
+    if show_surface_now {
+        let _ = ShowWindow(child_hwnd, SW_SHOWNA);
+        let _ = InvalidateRect(hwnd, None, true);
+    }
 }
 
 unsafe extern "system" fn pip_wnd_proc(
@@ -1058,7 +1325,7 @@ unsafe extern "system" fn pip_wnd_proc(
             LRESULT(0)
         }
         WM_PIP_FRAME => {
-            pump_wgc_frame();
+            pump_wgc_frame(hwnd);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -1067,7 +1334,12 @@ unsafe extern "system" fn pip_wnd_proc(
             LRESULT(0)
         }
         WM_NCHITTEST => {
-            let locked = STATE.with(|s| s.borrow().as_ref().map(|st| st.locked).unwrap_or(false));
+            let locked = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.locked))
+                    .unwrap_or(false)
+            });
             if !locked {
                 let mut rc = RECT::default();
                 let _ = GetWindowRect(hwnd, &mut rc);
@@ -1094,15 +1366,19 @@ unsafe extern "system" fn pip_wnd_proc(
                     toggle_interactive(hwnd);
                 }
                 HeaderHit::Focus => {
-                    if let Some(src) = STATE.with(|s| s.borrow().as_ref().map(|st| st.source_hwnd)) {
+                    if let Some(src) = STATE.with(|s| {
+                        s.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
+                    }) {
                         focus_source(src);
                     }
                 }
                 HeaderHit::ResizePreset => {
                     let ar = STATE.with(|s| {
-                        s.borrow()
-                            .as_ref()
-                            .map(|st| st.aspect_ratio)
+                        s.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|st| st.aspect_ratio))
                             .unwrap_or(0.5625)
                     });
                     let next_w = if w < 480 { 560 } else { 360 };
@@ -1110,7 +1386,10 @@ unsafe extern "system" fn pip_wnd_proc(
                 }
                 HeaderHit::Drag => {
                     let locked = STATE.with(|s| {
-                        s.borrow().as_ref().map(|st| st.locked).unwrap_or(false)
+                        s.try_borrow()
+                            .ok()
+                            .and_then(|g| g.as_ref().map(|st| st.locked))
+                            .unwrap_or(false)
                     });
                     if !locked {
                         let _ = ReleaseCapture();
@@ -1124,13 +1403,33 @@ unsafe extern "system" fn pip_wnd_proc(
                 }
                 HeaderHit::None => {
                     let (is_min, locked, interactive, src) = STATE.with(|s| {
-                        s.borrow()
-                            .as_ref()
-                            .map(|st| (st.last_minimized, st.locked, st.interactive, st.source_hwnd))
+                        s.try_borrow()
+                            .ok()
+                            .and_then(|g| {
+                                g.as_ref().map(|st| {
+                                    (st.last_minimized, st.locked, st.interactive, st.source_hwnd)
+                                })
+                            })
                             .unwrap_or((false, false, false, HWND::default()))
                     });
                     if is_min {
+                        STATE.with(|s| {
+                            if let Ok(mut guard) = s.try_borrow_mut() {
+                                if let Some(st) = guard.as_mut() {
+                                    st.pending_bury_after_restore = true;
+                                }
+                            }
+                        });
                         restore_source_behind(src);
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
                     } else if interactive {
                         forward_click_to_source(hwnd, x, y, true);
                     } else if !locked {
@@ -1149,20 +1448,28 @@ unsafe extern "system" fn pip_wnd_proc(
         WM_LBUTTONUP => {
             let x = (lparam.0 & 0xffff) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
-            let interactive =
-                STATE.with(|s| s.borrow().as_ref().map(|st| st.interactive).unwrap_or(false));
+            let interactive = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.interactive))
+                    .unwrap_or(false)
+            });
             if interactive && y >= HEADER_HEIGHT {
                 forward_click_to_source(hwnd, x, y, false);
             }
             LRESULT(0)
         }
-        WM_LBUTTONDBLCLK => {
+        WM_LBUTTONDBLCLK | WM_NCLBUTTONDBLCLK => {
             toggle_interactive(hwnd);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            let interactive =
-                STATE.with(|s| s.borrow().as_ref().map(|st| st.interactive).unwrap_or(false));
+            let interactive = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.interactive))
+                    .unwrap_or(false)
+            });
             if interactive {
                 forward_wheel_to_source(hwnd, wparam, lparam);
             }
@@ -1173,7 +1480,12 @@ unsafe extern "system" fn pip_wnd_proc(
             LRESULT(0)
         }
         WM_SIZING => {
-            let ar = STATE.with(|s| s.borrow().as_ref().map(|st| st.aspect_ratio).unwrap_or(0.5625));
+            let ar = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.aspect_ratio))
+                    .unwrap_or(0.5625)
+            });
             let rc = &mut *(lparam.0 as *mut RECT);
             let w = (rc.right - rc.left).max(240);
             rc.right = rc.left + w;
@@ -1181,8 +1493,12 @@ unsafe extern "system" fn pip_wnd_proc(
             LRESULT(1)
         }
         WM_KEYDOWN => {
-            let interactive =
-                STATE.with(|s| s.borrow().as_ref().map(|st| st.interactive).unwrap_or(false));
+            let interactive = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.interactive))
+                    .unwrap_or(false)
+            });
             if wparam.0 == VK_ESCAPE.0 as usize {
                 if interactive {
                     set_interactive(hwnd, false);
@@ -1195,8 +1511,12 @@ unsafe extern "system" fn pip_wnd_proc(
             LRESULT(0)
         }
         WM_KEYUP | WM_CHAR => {
-            let interactive =
-                STATE.with(|s| s.borrow().as_ref().map(|st| st.interactive).unwrap_or(false));
+            let interactive = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.interactive))
+                    .unwrap_or(false)
+            });
             if interactive {
                 forward_key_to_source(msg, wparam, lparam);
             }
@@ -1207,71 +1527,141 @@ unsafe extern "system" fn pip_wnd_proc(
             let _ = GetClientRect(hwnd, &mut rc);
             let (left, top, right, bottom) =
                 thumbnail_dest_rect(rc.right - rc.left, rc.bottom - rc.top);
-            STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut() {
-                    if let Some(t) = st.thumb_handle {
-                        apply_thumbnail(hwnd, t, st.opacity, st.visible && !st.last_minimized);
-                    }
-                    if let Some(ref mut wgc) = st.wgc {
-                        wgc.resize(left, top, right - left, bottom - top);
+            let extracted = STATE.with(|s| {
+                if let Ok(mut guard) = s.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        return Some((
+                            st.thumb_handle,
+                            st.opacity,
+                            st.visible && !st.last_minimized,
+                            st.wgc.take(),
+                        ));
                     }
                 }
+                None
             });
+            if let Some((thumb_opt, opacity, show_thumb, wgc_opt)) = extracted {
+                if let Some(t) = thumb_opt {
+                    apply_thumbnail(hwnd, t, opacity, show_thumb);
+                }
+                if let Some(mut wgc) = wgc_opt {
+                    wgc.resize(left, top, right - left, bottom - top);
+                    STATE.with(|s| {
+                        if let Ok(mut guard) = s.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                st.wgc = Some(wgc);
+                                return;
+                            }
+                        }
+                        drop(wgc);
+                    });
+                }
+            }
             let _ = InvalidateRect(hwnd, None, true);
             LRESULT(0)
         }
         WM_TIMER => {
             if wparam.0 == TIMER_WGC_PUMP_ID {
-                pump_wgc_frame();
+                pump_wgc_frame(hwnd);
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_MONITOR_ID {
-                let mut closed = false;
-                let mut repaint = false;
-                let mut notify_min: Option<(Arc<dyn Fn(&str, bool) + Send + Sync>, bool)> = None;
+                let snapshot = STATE.with(|s| {
+                    s.try_borrow().ok().and_then(|g| {
+                        g.as_ref().map(|st| {
+                            (
+                                st.source_hwnd,
+                                st.last_minimized,
+                                st.thumb_handle,
+                                st.opacity,
+                                st.visible,
+                                st.has_first_frame,
+                                st.wgc.as_ref().map(|w| w.child_hwnd()),
+                                st.last_src_size,
+                                st.on_event.clone(),
+                            )
+                        })
+                    })
+                });
+                let Some((
+                    source_hwnd,
+                    last_minimized,
+                    thumb_handle,
+                    opacity,
+                    visible,
+                    has_first_frame,
+                    wgc_child_hwnd,
+                    last_src_size,
+                    on_event,
+                )) = snapshot
+                else {
+                    return LRESULT(0);
+                };
 
-                STATE.with(|s| {
-                    if let Some(st) = s.borrow_mut().as_mut() {
-                        if !IsWindow(st.source_hwnd).as_bool() {
-                            closed = true;
-                            return;
-                        }
-                        let is_min = IsIconic(st.source_hwnd).as_bool();
-                        if is_min != st.last_minimized {
-                            st.last_minimized = is_min;
-                            if let Some(t) = st.thumb_handle {
-                                apply_thumbnail(hwnd, t, st.opacity, st.visible && !is_min);
-                            }
-                            if let Some(ref wgc) = st.wgc {
-                                wgc.set_visible(st.visible && !is_min);
-                            }
-                            repaint = true;
-                            notify_min = Some((st.on_event.clone(), is_min));
-                        } else if !is_min {
-                            if let Some(t) = st.thumb_handle {
-                                if let Ok(sz) = DwmQueryThumbnailSourceSize(t) {
-                                    if sz.cx > 200
-                                        && sz.cy > 100
-                                        && (sz.cx, sz.cy) != st.last_src_size
-                                    {
-                                        st.last_src_size = (sz.cx, sz.cy);
-                                        st.aspect_ratio = sz.cy as f64 / sz.cx as f64;
-                                        apply_thumbnail(hwnd, t, st.opacity, st.visible);
-                                    }
+                if !IsWindow(source_hwnd).as_bool() {
+                    let _ = DestroyWindow(hwnd);
+                    return LRESULT(0);
+                }
+
+                let is_min = IsIconic(source_hwnd).as_bool();
+                if is_min != last_minimized {
+                    let bury_now = STATE.with(|s| {
+                        if let Ok(mut guard) = s.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                st.last_minimized = is_min;
+                                if !is_min && st.pending_bury_after_restore {
+                                    st.pending_bury_after_restore = false;
+                                    return true;
                                 }
                             }
                         }
+                        false
+                    });
+                    if bury_now {
+                        let _ = SetWindowPos(
+                            source_hwnd,
+                            HWND_BOTTOM,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                        let _ = SetWindowPos(
+                            hwnd,
+                            HWND_TOPMOST,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
                     }
-                });
-
-                if repaint {
+                    if let Some(t) = thumb_handle {
+                        apply_thumbnail(hwnd, t, opacity, visible && !is_min);
+                    }
+                    if let Some(child_hwnd) = wgc_child_hwnd {
+                        let show = should_show_wgc_surface(visible, is_min, has_first_frame);
+                        let _ = ShowWindow(child_hwnd, if show { SW_SHOWNA } else { SW_HIDE });
+                    }
                     let _ = InvalidateRect(hwnd, None, true);
-                }
-                if let Some((cb, is_min)) = notify_min {
-                    cb("minimized", is_min);
-                }
-                if closed {
-                    let _ = DestroyWindow(hwnd);
+                    on_event("minimized", is_min);
+                } else if !is_min {
+                    if let Some(t) = thumb_handle {
+                        if let Ok(sz) = DwmQueryThumbnailSourceSize(t) {
+                            if sz.cx > 200 && sz.cy > 100 && (sz.cx, sz.cy) != last_src_size {
+                                STATE.with(|s| {
+                                    if let Ok(mut guard) = s.try_borrow_mut() {
+                                        if let Some(st) = guard.as_mut() {
+                                            st.last_src_size = (sz.cx, sz.cy);
+                                            st.aspect_ratio = sz.cy as f64 / sz.cx as f64;
+                                        }
+                                    }
+                                });
+                                apply_thumbnail(hwnd, t, opacity, visible);
+                            }
+                        }
+                    }
                 }
             }
             LRESULT(0)
@@ -1279,7 +1669,7 @@ unsafe extern "system" fn pip_wnd_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_MONITOR_ID);
             let _ = KillTimer(hwnd, TIMER_WGC_PUMP_ID);
-            if let Some(st) = STATE.with(|s| s.borrow_mut().take()) {
+            if let Some(st) = STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take())) {
                 drop(st.wgc);
                 if let Some(t) = st.thumb_handle {
                     let _ = DwmUnregisterThumbnail(t);
@@ -1337,5 +1727,34 @@ mod tests {
         assert!(requires_foreground_click_assist("Code.exe"));
         assert!(!requires_foreground_click_assist("notepad.exe"));
         assert!(!requires_foreground_click_assist("powershell.exe"));
+    }
+
+    #[test]
+    fn maps_pip_coordinates_to_screen_point_with_offset() {
+        assert_eq!(
+            map_pip_to_screen_point(
+                210,
+                HEADER_HEIGHT + 118,
+                420,
+                HEADER_HEIGHT + 236,
+                100,
+                50,
+                2020,
+                1130,
+            ),
+            Some((1060, 590))
+        );
+        assert_eq!(
+            map_pip_to_screen_point(50, 10, 420, HEADER_HEIGHT + 236, 100, 50, 2020, 1130),
+            None
+        );
+    }
+
+    #[test]
+    fn wgc_surface_visibility_requires_visible_unminimized_first_frame() {
+        assert!(should_show_wgc_surface(true, false, true));
+        assert!(!should_show_wgc_surface(true, false, false));
+        assert!(!should_show_wgc_surface(true, true, true));
+        assert!(!should_show_wgc_surface(false, false, true));
     }
 }

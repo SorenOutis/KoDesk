@@ -76,6 +76,7 @@ export const ipc = {
     call<ShortcutStatus>('update_launcher_shortcut', { accelerator }),
   showLauncher: () => call<void>('show_launcher'),
   closeLauncher: () => call<void>('close_launcher'),
+  setLauncherLayout: (layout: 'radial' | 'cards') => call<void>('set_launcher_layout', { layout }),
 
   // Widgets
   listWidgetInstances: () => call<WidgetInstanceRecord[]>('list_widget_instances'),
