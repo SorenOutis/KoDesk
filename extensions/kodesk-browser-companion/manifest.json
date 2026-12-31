@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "KoDesk Browser Companion",
+  "version": "0.1.0",
+  "description": "Toggle native always-on-top video Picture-in-Picture on any website (YouTube, Facebook Reels, Twitch, etc.) — built for KoDesk.",
+  "permissions": ["activeTab", "scripting"],
+  "action": {
+    "default_title": "KoDesk — Toggle Video PiP (Alt+Shift+P)",
+    "default_icon": {
+      "32": "icons/32x32.png",
+      "128": "icons/128x128.png"
+    }
+  },
+  "icons": {
+    "32": "icons/32x32.png",
+    "128": "icons/128x128.png"
+  },
+  "background": {
+    "service_worker": "background.js"
+  },
+  "commands": {
+    "toggle-video-pip": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "Toggle Picture-in-Picture for the active playing video"
+    }
+  }
+}
