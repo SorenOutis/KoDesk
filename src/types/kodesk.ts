@@ -48,6 +48,7 @@ export interface PipSessionInfo {
   locked: boolean;
   visible: boolean;
   isMinimized: boolean;
+  fallbackReason?: string | null;
 }
 
 export interface RecentTargetRecord {

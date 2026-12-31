@@ -8,4 +8,11 @@
 6. **Multi-window WebView2 widgets:** Standalone floating widget windows each host a WebView2 view; keep active widgets minimal on low-RAM machines. A future release may consolidate lightweight widgets into a single per-monitor click-through overlay host.
 7. **Tier 2 local agent signals:** Local session watchers only report verifiable file presence and timestamps from documented directories (`~/.claude/projects`, `~/.codex`)—never internal task state or fabricated completion percentages.
 8. **macOS support:** Architecture seams exist in `src-tauri/src/platform/traits.rs`, but v0.1 ships Windows 10/11 only.
-9. **Occluded Chromium/Opera video turns black after a few seconds:** Opera, Chrome, and Edge pause `<video>` frame decoding when their window is 100% covered behind another window (`calculate-native-win-occlusion`), while audio continues playing. To keep occluded browser video live continuously in KoDesk PiP, open `opera://flags/#calculate-native-win-occlusion` (or `chrome://flags/#calculate-native-win-occlusion`), set it to **Disabled**, and relaunch the browser.
+9. **Occluded browser video pauses or turns black while audio continues:** Chrome, Edge, Opera, and Firefox pause video rendering when a browser window is fully covered behind another window. KoDesk can only mirror what the browser actually draws.
+   - **Chrome / Edge / Opera (recommended CLI flags — more reliable than `chrome://flags`):** Close the browser completely (check Task Manager for leftover background processes), then launch it with:
+     ```text
+     --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
+     ```
+     You can append these flags to the end of the browser shortcut's **Target** field.
+   - **Firefox:** Open `about:config` and set `widget.windows.window_occlusion_tracking.enabled` to `false`.
+   - **Note on DRM:** Protected streaming sites (Netflix, Prime Video, etc.) may appear black intentionally due to OS/browser content protection; KoDesk does not attempt to bypass DRM.

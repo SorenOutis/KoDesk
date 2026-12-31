@@ -143,8 +143,9 @@ pub fn spawn_dwm_pip_window(
     initial_locked: bool,
     offset_index: i32,
     on_event: Arc<dyn Fn(&str, bool) + Send + Sync>,
-) -> Result<(PipWindowHandle, i32, i32, bool, String), String> {
-    let (ready_tx, ready_rx) = mpsc::channel::<Result<(isize, i32, i32, bool, String), String>>();
+) -> Result<(PipWindowHandle, i32, i32, bool, String, Option<String>), String> {
+    let (ready_tx, ready_rx) =
+        mpsc::channel::<Result<(isize, i32, i32, bool, String, Option<String>), String>>();
     let (cmd_tx, cmd_rx) = mpsc::channel::<PipCommand>();
 
     thread::spawn(move || unsafe {
@@ -196,13 +197,14 @@ pub fn spawn_dwm_pip_window(
 
         let is_min = IsIconic(source_hwnd).as_bool();
         let mut active_engine = "dwm".to_string();
+        let mut fallback_reason: Option<String> = None;
         let mut wgc_opt: Option<WgcRenderer> = None;
         let mut thumb_opt: Option<isize> = None;
         let mut valid_src = (1280, 720);
 
         if requested_engine == "wgc" {
             let (content_w_init, content_h_init) = fit_aspect_ratio(1280, 720, initial_width);
-            if let Ok(renderer) = WgcRenderer::new(
+            match WgcRenderer::new(
                 dest_hwnd,
                 source_hwnd,
                 0,
@@ -211,12 +213,18 @@ pub fn spawn_dwm_pip_window(
                 content_h_init,
                 WM_PIP_FRAME,
             ) {
-                let (sw, sh) = renderer.source_size();
-                if !is_min && sw > 200 && sh > 100 {
-                    valid_src = (sw, sh);
+                Ok(renderer) => {
+                    let (sw, sh) = renderer.source_size();
+                    if !is_min && sw > 200 && sh > 100 {
+                        valid_src = (sw, sh);
+                    }
+                    wgc_opt = Some(renderer);
+                    active_engine = "wgc".to_string();
                 }
-                wgc_opt = Some(renderer);
-                active_engine = "wgc".to_string();
+                Err(e) => {
+                    eprintln!("WGC failed, falling back to DWM: {e}");
+                    fallback_reason = Some(e);
+                }
             }
         }
 
@@ -287,7 +295,14 @@ pub fn spawn_dwm_pip_window(
         if using_wgc {
             let _ = SetTimer(dest_hwnd, TIMER_WGC_PUMP_ID, 33, None);
         }
-        let _ = ready_tx.send(Ok((dest_hwnd.0 as isize, pip_w, pip_h, is_min, active_engine)));
+        let _ = ready_tx.send(Ok((
+            dest_hwnd.0 as isize,
+            pip_w,
+            pip_h,
+            is_min,
+            active_engine,
+            fallback_reason,
+        )));
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -296,11 +311,18 @@ pub fn spawn_dwm_pip_window(
         }
     });
 
-    let (hwnd_raw, width, height, is_min, active_engine) = ready_rx
+    let (hwnd_raw, width, height, is_min, active_engine, fallback_reason) = ready_rx
         .recv()
         .map_err(|_| "Failed to start PiP window thread.".to_string())??;
 
-    Ok((PipWindowHandle { hwnd_raw, cmd_tx }, width, height, is_min, active_engine))
+    Ok((
+        PipWindowHandle { hwnd_raw, cmd_tx },
+        width,
+        height,
+        is_min,
+        active_engine,
+        fallback_reason,
+    ))
 }
 
 unsafe fn apply_thumbnail(dest_hwnd: HWND, thumb_handle: isize, opacity: f64, visible: bool) {

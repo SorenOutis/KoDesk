@@ -22,6 +22,7 @@ pub struct PipSessionInfo {
     pub locked: bool,
     pub visible: bool,
     pub is_minimized: bool,
+    pub fallback_reason: Option<String>,
 }
 
 struct ActiveSession {
@@ -116,16 +117,17 @@ impl PipSessionManager {
             requested_engine
         };
 
-        let (handle, actual_w, actual_h, is_min, active_engine) = spawn_dwm_pip_window(
-            source_hwnd,
-            title.clone(),
-            resolved_engine,
-            width,
-            opacity,
-            locked,
-            offset_index,
-            callback,
-        )?;
+        let (handle, actual_w, actual_h, is_min, active_engine, fallback_reason) =
+            spawn_dwm_pip_window(
+                source_hwnd,
+                title.clone(),
+                resolved_engine,
+                width,
+                opacity,
+                locked,
+                offset_index,
+                callback,
+            )?;
 
         let info = PipSessionInfo {
             id: session_id.clone(),
@@ -139,6 +141,7 @@ impl PipSessionManager {
             locked,
             visible: true,
             is_minimized: is_min,
+            fallback_reason,
         };
 
         self.sessions.lock().unwrap().insert(

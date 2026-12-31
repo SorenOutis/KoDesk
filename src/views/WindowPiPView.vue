@@ -147,6 +147,15 @@ async function stopAll() {
           </div>
 
           <div
+            v-if="s.fallbackReason"
+            class="mt-2 flex items-start gap-1.5 text-[11px]"
+            style="color: var(--warning)"
+          >
+            <AlertTriangle :size="12" class="mt-0.5 shrink-0" />
+            <span>WGC fallback to DWM: {{ s.fallbackReason }}</span>
+          </div>
+
+          <div
             v-if="s.isMinimized"
             class="mt-2 flex items-center justify-between gap-2 text-[11px]"
             style="color: var(--warning)"
