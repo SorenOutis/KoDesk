@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+dist/
+src-tauri/target/
+spikes/**/target/
+
+# Test artifacts
+test-results/
+playwright-report/
+
+# Local databases & logs
+*.sqlite3*
+*.log
+
+# Machine-specific setup helpers
+scripts/vs-install.log
+scripts/install-vs-buildtools-d.ps1
+
+# OS noise
+.DS_Store
+Thumbs.db
