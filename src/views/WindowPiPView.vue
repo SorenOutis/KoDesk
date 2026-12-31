@@ -18,6 +18,7 @@ const store = useAppStore();
 const query = ref('');
 const actionError = ref<string | null>(null);
 const actionNotice = ref<string | null>(null);
+const confirmRelaunchHwnd = ref<number | null>(null);
 
 function isChromiumBrowser(processName: string): boolean {
   const lower = processName.toLowerCase();
@@ -25,6 +26,7 @@ function isChromiumBrowser(processName: string): boolean {
 }
 
 async function relaunchBrowser(win: WindowInfo) {
+  confirmRelaunchHwnd.value = null;
   actionError.value = null;
   actionNotice.value = null;
   try {
@@ -255,15 +257,36 @@ async function stopAll() {
             </div>
           </div>
           <div class="flex shrink-0 items-center gap-1.5">
-            <button
-              v-if="isChromiumBrowser(w.processName)"
-              class="btn px-2.5 py-1.5 text-xs"
-              title="Relaunch browser with occlusion-free flags so occluded video stays live"
-              @click="relaunchBrowser(w)"
-            >
-              Keep Video Live
-            </button>
-            <button class="btn btn-primary px-3 py-1.5 text-xs" @click="startPipFor(w)">
+            <template v-if="isChromiumBrowser(w.processName)">
+              <template v-if="confirmRelaunchHwnd === w.hwnd">
+                <span class="text-[11px]" style="color: var(--warning)">Force-restarts browser</span>
+                <button
+                  type="button"
+                  class="btn btn-danger px-2.5 py-1.5 text-xs"
+                  title="Close all instances of this browser and relaunch with occlusion-free flags"
+                  @click="relaunchBrowser(w)"
+                >
+                  Confirm Relaunch
+                </button>
+                <button
+                  type="button"
+                  class="btn px-2 py-1.5 text-xs"
+                  @click="confirmRelaunchHwnd = null"
+                >
+                  Cancel
+                </button>
+              </template>
+              <button
+                v-else
+                type="button"
+                class="btn px-2.5 py-1.5 text-xs"
+                title="Relaunch browser with occlusion-free flags so occluded video stays live"
+                @click="confirmRelaunchHwnd = w.hwnd"
+              >
+                Keep Video Live
+              </button>
+            </template>
+            <button type="button" class="btn btn-primary px-3 py-1.5 text-xs" @click="startPipFor(w)">
               <PictureInPicture2 :size="13" />
               <span>Open PiP</span>
             </button>
