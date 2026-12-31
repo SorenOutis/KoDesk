@@ -11,8 +11,8 @@
 9. **Occluded browser video pauses or turns black while audio continues:** Chrome, Edge, Opera, and Firefox pause video rendering when a browser window is fully covered behind another window. KoDesk can only mirror what the browser actually draws.
    - **Chrome / Edge / Opera (recommended CLI flags — more reliable than `chrome://flags`):** Close the browser completely (check Task Manager for leftover background processes), then launch it with:
      ```text
-     --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows
+     --disable-features=CalculateNativeWinOcclusion --disable-backgrounding-occluded-windows --disable-background-timer-throttling --disable-renderer-backgrounding
      ```
-     You can append these flags to the end of the browser shortcut's **Target** field.
+     **Important:** On Windows, the **pinned Taskbar icon** is its own separate `.lnk` file (`%APPDATA%\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar\`). Run [`scripts/patch-browser-shortcuts.ps1`](file:///D:/KoDesk/scripts/patch-browser-shortcuts.ps1) to idempotently update Desktop, Start Menu, and pinned Taskbar shortcuts together.
    - **Firefox:** Open `about:config` and set `widget.windows.window_occlusion_tracking.enabled` to `false`.
    - **Note on DRM:** Protected streaming sites (Netflix, Prime Video, etc.) may appear black intentionally due to OS/browser content protection; KoDesk does not attempt to bypass DRM.
