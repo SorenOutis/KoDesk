@@ -33,7 +33,7 @@ KoDesk is a minimalist, local-first Windows desktop companion built with **Tauri
 
 ---
 
-## Development & Build (Drive D Hygiene)
+## Development & Build
 
 ```powershell
 $env:RUSTUP_HOME = "D:\.rustup"
