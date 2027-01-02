@@ -23,14 +23,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, ReleaseCaptur
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumChildWindows, GetClassNameW, GetClientRect, GetCursorPos,
-    GetGUIThreadInfo, GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic,
-    IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
-    SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TrackPopupMenu, TranslateMessage, WindowFromPoint, CS_DBLCLKS, GUITHREADINFO, HTBOTTOM,
-    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
+    IsChild, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
+    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
+    ShowWindowAsync, TrackPopupMenu, TranslateMessage, WindowFromPoint, CS_DBLCLKS, GUITHREADINFO,
+    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
-    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
+    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNA,
+    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
     WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
     WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
@@ -48,6 +48,215 @@ const WM_PIP_CMD: u32 = WM_APP + 42;
 const WM_PIP_FRAME: u32 = WM_APP + 43;
 const TIMER_MONITOR_ID: usize = 1;
 const TIMER_WGC_PUMP_ID: usize = 2;
+
+/// Number of 250ms monitor timer ticks before retrying an uncompleted auto-restore (~1s).
+const AUTO_RESTORE_RETRY_TICKS: u32 = 4;
+/// Maximum automatic restore attempts per minimized episode before entering Failed.
+const MAX_AUTO_RESTORE_ATTEMPTS: u32 = 2;
+/// Cooldown window (in 250ms ticks) to detect rapid minimize/restore thrashing (~1s).
+const RAPID_MINIMIZE_WINDOW_TICKS: u32 = 4;
+/// Rapid minimize/restore cycles within the cooldown window before tripping the circuit-breaker.
+const MAX_RAPID_MINIMIZE_CYCLES: u32 = 3;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestorePhase {
+    Normal,
+    Restoring { attempts: u32, ticks_waiting: u32 },
+    Failed,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MonitorTickOutcome {
+    pub minimized_changed: bool,
+    pub is_minimized: bool,
+    pub trigger_restore_behind: bool,
+    pub bury_source_behind: bool,
+    pub repaint_needed: bool,
+}
+
+/// Deterministic state machine governing automatic background restoration of minimized PiP sources.
+///
+/// Tracks restore attempts, pending z-order burial after asynchronous `ShowWindowAsync`, and a
+/// rapid-minimize circuit-breaker so misbehaving windows cannot trigger infinite restore loops.
+#[derive(Debug, Clone)]
+pub struct MinimizedRestoreState {
+    phase: RestorePhase,
+    pending_bury: bool,
+    ticks_since_restore: u32,
+    rapid_minimize_cycles: u32,
+}
+
+impl MinimizedRestoreState {
+    pub fn new(initially_minimized: bool) -> (Self, bool) {
+        if initially_minimized {
+            (
+                Self {
+                    phase: RestorePhase::Restoring {
+                        attempts: 1,
+                        ticks_waiting: 0,
+                    },
+                    pending_bury: true,
+                    ticks_since_restore: 0,
+                    rapid_minimize_cycles: 0,
+                },
+                true,
+            )
+        } else {
+            (
+                Self {
+                    phase: RestorePhase::Normal,
+                    pending_bury: false,
+                    ticks_since_restore: RAPID_MINIMIZE_WINDOW_TICKS,
+                    rapid_minimize_cycles: 0,
+                },
+                false,
+            )
+        }
+    }
+
+    pub fn is_minimized(&self) -> bool {
+        !matches!(self.phase, RestorePhase::Normal)
+    }
+
+    pub fn is_restore_failed(&self) -> bool {
+        matches!(self.phase, RestorePhase::Failed)
+    }
+
+    #[allow(dead_code)]
+    pub fn phase(&self) -> RestorePhase {
+        self.phase
+    }
+
+    /// Suppresses pending z-order burial when the user explicitly focuses the source window.
+    pub fn on_manual_focus(&mut self) {
+        self.pending_bury = false;
+    }
+
+    /// Requests a manual background restore (e.g. context menu or retry click after failure).
+    /// Returns false if the source is already unminimized.
+    pub fn request_manual_restore(&mut self, currently_minimized: bool) -> bool {
+        if !currently_minimized {
+            return false;
+        }
+        self.rapid_minimize_cycles = 0;
+        self.phase = RestorePhase::Restoring {
+            attempts: 1,
+            ticks_waiting: 0,
+        };
+        self.pending_bury = true;
+        true
+    }
+
+    pub fn on_tick(
+        &mut self,
+        is_now_minimized: bool,
+        source_is_foreground: bool,
+    ) -> MonitorTickOutcome {
+        match (self.phase, is_now_minimized) {
+            (RestorePhase::Normal, false) => {
+                self.ticks_since_restore = self.ticks_since_restore.saturating_add(1);
+                if self.ticks_since_restore >= RAPID_MINIMIZE_WINDOW_TICKS {
+                    self.rapid_minimize_cycles = 0;
+                }
+                MonitorTickOutcome {
+                    is_minimized: false,
+                    ..Default::default()
+                }
+            }
+            (RestorePhase::Restoring { .. } | RestorePhase::Failed, false) => {
+                let bury_source_behind = self.pending_bury && !source_is_foreground;
+                self.phase = RestorePhase::Normal;
+                self.pending_bury = false;
+                self.ticks_since_restore = 0;
+                MonitorTickOutcome {
+                    minimized_changed: true,
+                    is_minimized: false,
+                    trigger_restore_behind: false,
+                    bury_source_behind,
+                    repaint_needed: true,
+                }
+            }
+            (RestorePhase::Normal, true) => {
+                if self.ticks_since_restore < RAPID_MINIMIZE_WINDOW_TICKS {
+                    self.rapid_minimize_cycles = self.rapid_minimize_cycles.saturating_add(1);
+                } else {
+                    self.rapid_minimize_cycles = 0;
+                }
+                if self.rapid_minimize_cycles >= MAX_RAPID_MINIMIZE_CYCLES {
+                    self.phase = RestorePhase::Failed;
+                    self.pending_bury = false;
+                    MonitorTickOutcome {
+                        minimized_changed: true,
+                        is_minimized: true,
+                        trigger_restore_behind: false,
+                        bury_source_behind: false,
+                        repaint_needed: true,
+                    }
+                } else {
+                    self.phase = RestorePhase::Restoring {
+                        attempts: 1,
+                        ticks_waiting: 0,
+                    };
+                    self.pending_bury = true;
+                    MonitorTickOutcome {
+                        minimized_changed: true,
+                        is_minimized: true,
+                        trigger_restore_behind: true,
+                        bury_source_behind: false,
+                        repaint_needed: true,
+                    }
+                }
+            }
+            (
+                RestorePhase::Restoring {
+                    attempts,
+                    ticks_waiting,
+                },
+                true,
+            ) => {
+                let next_wait = ticks_waiting.saturating_add(1);
+                if next_wait >= AUTO_RESTORE_RETRY_TICKS {
+                    if attempts < MAX_AUTO_RESTORE_ATTEMPTS {
+                        self.phase = RestorePhase::Restoring {
+                            attempts: attempts + 1,
+                            ticks_waiting: 0,
+                        };
+                        MonitorTickOutcome {
+                            minimized_changed: false,
+                            is_minimized: true,
+                            trigger_restore_behind: true,
+                            bury_source_behind: false,
+                            repaint_needed: false,
+                        }
+                    } else {
+                        self.phase = RestorePhase::Failed;
+                        self.pending_bury = false;
+                        MonitorTickOutcome {
+                            minimized_changed: false,
+                            is_minimized: true,
+                            trigger_restore_behind: false,
+                            bury_source_behind: false,
+                            repaint_needed: true,
+                        }
+                    }
+                } else {
+                    self.phase = RestorePhase::Restoring {
+                        attempts,
+                        ticks_waiting: next_wait,
+                    };
+                    MonitorTickOutcome {
+                        is_minimized: true,
+                        ..Default::default()
+                    }
+                }
+            }
+            (RestorePhase::Failed, true) => MonitorTickOutcome {
+                is_minimized: true,
+                ..Default::default()
+            },
+        }
+    }
+}
 
 const WHEEL_STEP: i32 = 120;
 const MK_SHIFT_FLAG: usize = 0x0004;
@@ -325,7 +534,7 @@ struct WindowState {
     on_event: Arc<dyn Fn(&str, bool) + Send + Sync>,
     last_minimized: bool,
     has_first_frame: bool,
-    pending_bury_after_restore: bool,
+    restore_state: MinimizedRestoreState,
     wheel_accum_x: i32,
     wheel_accum_y: i32,
 }
@@ -472,6 +681,7 @@ pub fn spawn_dwm_pip_window(
 
         let opacity = initial_opacity.clamp(0.3, 1.0);
         let using_wgc = wgc_opt.is_some();
+        let (restore_state, should_restore_now) = MinimizedRestoreState::new(is_min);
 
         STATE.with(|s| {
             *s.borrow_mut() = Some(WindowState {
@@ -490,23 +700,14 @@ pub fn spawn_dwm_pip_window(
                 on_event: on_event.clone(),
                 last_minimized: is_min,
                 has_first_frame,
-                pending_bury_after_restore: is_min,
+                restore_state,
                 wheel_accum_x: 0,
                 wheel_accum_y: 0,
             });
         });
 
-        if is_min {
-            restore_source_behind(source_hwnd);
-            let _ = SetWindowPos(
-                dest_hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-            );
+        if should_restore_now {
+            restore_source_behind(source_hwnd, dest_hwnd);
         }
 
         if let Some(t) = thumb_opt {
@@ -587,12 +788,44 @@ unsafe fn focus_source(hwnd: HWND) {
     }
 }
 
-unsafe fn restore_source_behind(hwnd: HWND) {
-    if IsWindow(hwnd).as_bool() && IsIconic(hwnd).as_bool() {
-        let _ = ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+/// Restore a minimized source window in the background without activating it or stealing focus,
+/// place it at the bottom of the Z-order, and keep the PiP window topmost.
+///
+/// Uses `ShowWindowAsync(SW_SHOWNOACTIVATE)` and `SetWindowPos(HWND_BOTTOM, SWP_ASYNCWINDOWPOS)`
+/// so cross-thread or temporarily busy source windows never block the PiP UI thread.
+unsafe fn restore_source_behind(source_hwnd: HWND, pip_hwnd: HWND) -> bool {
+    if !IsWindow(source_hwnd).as_bool() || !IsIconic(source_hwnd).as_bool() {
+        return false;
+    }
+
+    let fg_before = GetForegroundWindow();
+    let shown = ShowWindowAsync(source_hwnd, SW_SHOWNOACTIVATE).as_bool();
+    if !shown {
+        eprintln!(
+            "KoDesk PiP: ShowWindowAsync(SW_SHOWNOACTIVATE) returned false for source HWND {:?}",
+            source_hwnd
+        );
+    }
+
+    if let Err(e) = SetWindowPos(
+        source_hwnd,
+        HWND_BOTTOM,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+    ) {
+        eprintln!(
+            "KoDesk PiP: SetWindowPos(HWND_BOTTOM) failed for source HWND {:?}: {}",
+            source_hwnd, e
+        );
+    }
+
+    if IsWindow(pip_hwnd).as_bool() {
         let _ = SetWindowPos(
-            hwnd,
-            HWND_BOTTOM,
+            pip_hwnd,
+            HWND_TOPMOST,
             0,
             0,
             0,
@@ -600,6 +833,85 @@ unsafe fn restore_source_behind(hwnd: HWND) {
             SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
         );
     }
+
+    let fg_after = GetForegroundWindow();
+    if fg_after == source_hwnd && fg_before != source_hwnd {
+        eprintln!(
+            "KoDesk PiP: warning - foreground shifted from {:?} to source HWND {:?} during background restore",
+            fg_before, source_hwnd
+        );
+    }
+
+    shown
+}
+
+/// Push an already-unminimized source window behind other windows without activating it,
+/// unless the user has brought it to the foreground.
+unsafe fn bury_source_behind(source_hwnd: HWND, pip_hwnd: HWND) {
+    if !IsWindow(source_hwnd).as_bool()
+        || IsIconic(source_hwnd).as_bool()
+        || GetForegroundWindow() == source_hwnd
+    {
+        return;
+    }
+
+    if let Err(e) = SetWindowPos(
+        source_hwnd,
+        HWND_BOTTOM,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+    ) {
+        eprintln!(
+            "KoDesk PiP: bury SetWindowPos(HWND_BOTTOM) failed for source HWND {:?}: {}",
+            source_hwnd, e
+        );
+    }
+
+    if IsWindow(pip_hwnd).as_bool() {
+        let _ = SetWindowPos(
+            pip_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
+unsafe fn request_manual_restore_behind(pip_hwnd: HWND) {
+    let src_opt = STATE.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                if IsIconic(st.source_hwnd).as_bool()
+                    && st.restore_state.request_manual_restore(true)
+                {
+                    st.last_minimized = st.restore_state.is_minimized();
+                    return Some(st.source_hwnd);
+                }
+            }
+        }
+        None
+    });
+    if let Some(src) = src_opt {
+        restore_source_behind(src, pip_hwnd);
+        let _ = InvalidateRect(pip_hwnd, None, true);
+    }
+}
+
+unsafe fn focus_source_with_state(src: HWND) {
+    STATE.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                st.restore_state.on_manual_focus();
+            }
+        }
+    });
+    focus_source(src);
 }
 
 unsafe fn toggle_interactive(hwnd: HWND) {
@@ -941,23 +1253,25 @@ unsafe fn paint_pip_window(hwnd: HWND) {
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
 
-    let (title, is_min, locked, interactive, has_wgc, has_first_frame) = STATE.with(|s| {
-        s.try_borrow()
-            .ok()
-            .and_then(|g| {
-                g.as_ref().map(|st| {
-                    (
-                        st.title.clone(),
-                        st.last_minimized,
-                        st.locked,
-                        st.interactive,
-                        st.wgc.is_some(),
-                        st.has_first_frame,
-                    )
+    let (title, is_min, restore_failed, locked, interactive, has_wgc, has_first_frame) =
+        STATE.with(|s| {
+            s.try_borrow()
+                .ok()
+                .and_then(|g| {
+                    g.as_ref().map(|st| {
+                        (
+                            st.title.clone(),
+                            st.last_minimized,
+                            st.restore_state.is_restore_failed(),
+                            st.locked,
+                            st.interactive,
+                            st.wgc.is_some(),
+                            st.has_first_frame,
+                        )
+                    })
                 })
-            })
-            .unwrap_or_else(|| ("PiP".to_string(), false, false, false, false, true))
-    });
+                .unwrap_or_else(|| ("PiP".to_string(), false, false, false, false, false, true))
+        });
 
     // Only fill header when WGC child surface is active, unminimized, and has presented a frame.
     let fill_rc = if has_wgc && !is_min && has_first_frame {
@@ -1144,8 +1458,10 @@ unsafe fn paint_pip_window(hwnd: HWND) {
             right: (w - 16).max(32),
             bottom: (h - 12).max(HEADER_HEIGHT + 40),
         };
-        let overlay = if is_min {
-            "Source window is minimized\nClick here to restore behind & resume live"
+        let overlay = if is_min && restore_failed {
+            "Source window is minimized\nClick here to retry restoring behind"
+        } else if is_min {
+            "Restoring source in background..."
         } else {
             "Waiting for live frames...\nSource window may be occluded"
         };
@@ -1260,17 +1576,11 @@ unsafe fn process_commands(hwnd: HWND) {
                         .ok()
                         .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
                 }) {
-                    focus_source(src);
+                    focus_source_with_state(src);
                 }
             }
             PipCommand::RestoreBehind => {
-                if let Some(src) = STATE.with(|s| {
-                    s.try_borrow()
-                        .ok()
-                        .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
-                }) {
-                    restore_source_behind(src);
-                }
+                request_manual_restore_behind(hwnd);
             }
             PipCommand::Close => {
                 let _ = DestroyWindow(hwnd);
@@ -1368,13 +1678,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
     match chosen.0 as u32 {
         MENU_INTERACTIVE => toggle_interactive(hwnd),
         MENU_RESTORE_BEHIND => {
-            if let Some(src) = STATE.with(|s| {
-                s.try_borrow()
-                    .ok()
-                    .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
-            }) {
-                restore_source_behind(src);
-            }
+            request_manual_restore_behind(hwnd);
         }
         MENU_FOCUS => {
             if let Some(src) = STATE.with(|s| {
@@ -1382,7 +1686,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                     .ok()
                     .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
             }) {
-                focus_source(src);
+                focus_source_with_state(src);
             }
         }
         MENU_COMPACT => {
@@ -1557,7 +1861,7 @@ unsafe extern "system" fn pip_wnd_proc(
                             .ok()
                             .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
                     }) {
-                        focus_source(src);
+                        focus_source_with_state(src);
                     }
                 }
                 HeaderHit::ResizePreset => {
@@ -1588,34 +1892,34 @@ unsafe extern "system" fn pip_wnd_proc(
                     }
                 }
                 HeaderHit::None => {
-                    let (is_min, locked, interactive, src) = STATE.with(|s| {
+                    let (is_min, restore_failed, locked, interactive) = STATE.with(|s| {
                         s.try_borrow()
                             .ok()
                             .and_then(|g| {
                                 g.as_ref().map(|st| {
-                                    (st.last_minimized, st.locked, st.interactive, st.source_hwnd)
+                                    (
+                                        st.last_minimized,
+                                        st.restore_state.is_restore_failed(),
+                                        st.locked,
+                                        st.interactive,
+                                    )
                                 })
                             })
-                            .unwrap_or((false, false, false, HWND::default()))
+                            .unwrap_or((false, false, false, false))
                     });
-                    if is_min {
-                        STATE.with(|s| {
-                            if let Ok(mut guard) = s.try_borrow_mut() {
-                                if let Some(st) = guard.as_mut() {
-                                    st.pending_bury_after_restore = true;
-                                }
-                            }
-                        });
-                        restore_source_behind(src);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                        );
+                    if is_min && restore_failed {
+                        request_manual_restore_behind(hwnd);
+                    } else if is_min {
+                        // Automatic background restoration is already in flight; allow dragging if unlocked.
+                        if !locked {
+                            let _ = ReleaseCapture();
+                            let _ = SendMessageW(
+                                hwnd,
+                                WM_NCLBUTTONDOWN,
+                                WPARAM(HTCAPTION as usize),
+                                LPARAM(0),
+                            );
+                        }
                     } else if interactive {
                         forward_click_to_source(hwnd, x, y, true);
                     } else if !locked {
@@ -1766,7 +2070,6 @@ unsafe extern "system" fn pip_wnd_proc(
                         g.as_ref().map(|st| {
                             (
                                 st.source_hwnd,
-                                st.last_minimized,
                                 st.thumb_handle,
                                 st.opacity,
                                 st.visible,
@@ -1780,7 +2083,6 @@ unsafe extern "system" fn pip_wnd_proc(
                 });
                 let Some((
                     source_hwnd,
-                    last_minimized,
                     thumb_handle,
                     opacity,
                     visible,
@@ -1799,49 +2101,38 @@ unsafe extern "system" fn pip_wnd_proc(
                 }
 
                 let is_min = IsIconic(source_hwnd).as_bool();
-                if is_min != last_minimized {
-                    let bury_now = STATE.with(|s| {
-                        if let Ok(mut guard) = s.try_borrow_mut() {
-                            if let Some(st) = guard.as_mut() {
-                                st.last_minimized = is_min;
-                                if !is_min && st.pending_bury_after_restore {
-                                    st.pending_bury_after_restore = false;
-                                    return true;
-                                }
-                            }
+                let src_is_fg = GetForegroundWindow() == source_hwnd;
+                let outcome = STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            let o = st.restore_state.on_tick(is_min, src_is_fg);
+                            st.last_minimized = o.is_minimized;
+                            return Some(o);
                         }
-                        false
-                    });
-                    if bury_now {
-                        let _ = SetWindowPos(
-                            source_hwnd,
-                            HWND_BOTTOM,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                        );
-                        let _ = SetWindowPos(
-                            hwnd,
-                            HWND_TOPMOST,
-                            0,
-                            0,
-                            0,
-                            0,
-                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
-                        );
                     }
+                    None
+                });
+                let Some(outcome) = outcome else {
+                    return LRESULT(0);
+                };
+
+                if outcome.trigger_restore_behind {
+                    restore_source_behind(source_hwnd, hwnd);
+                }
+                if outcome.bury_source_behind {
+                    bury_source_behind(source_hwnd, hwnd);
+                }
+                if outcome.minimized_changed {
                     if let Some(t) = thumb_handle {
-                        apply_thumbnail(hwnd, t, opacity, visible && !is_min);
+                        apply_thumbnail(hwnd, t, opacity, visible && !outcome.is_minimized);
                     }
                     if let Some(child_hwnd) = wgc_child_hwnd {
-                        let show = should_show_wgc_surface(visible, is_min, has_first_frame);
+                        let show =
+                            should_show_wgc_surface(visible, outcome.is_minimized, has_first_frame);
                         let _ = ShowWindow(child_hwnd, if show { SW_SHOWNA } else { SW_HIDE });
                     }
-                    let _ = InvalidateRect(hwnd, None, true);
-                    on_event("minimized", is_min);
-                } else if !is_min {
+                    on_event("minimized", outcome.is_minimized);
+                } else if !outcome.is_minimized {
                     if let Some(t) = thumb_handle {
                         if let Ok(sz) = DwmQueryThumbnailSourceSize(t) {
                             if sz.cx > 200 && sz.cy > 100 && (sz.cx, sz.cy) != last_src_size {
@@ -1857,6 +2148,9 @@ unsafe extern "system" fn pip_wnd_proc(
                             }
                         }
                     }
+                }
+                if outcome.repaint_needed {
+                    let _ = InvalidateRect(hwnd, None, true);
                 }
             }
             LRESULT(0)
@@ -2076,5 +2370,742 @@ mod tests {
         let (l_max, _, r_max, _) = constrain_sizing_rect(windows::Win32::UI::WindowsAndMessaging::WMSZ_RIGHT, 100, 100, 2000, 300, ar);
         assert_eq!(r_max - l_max, 1280);
         assert_eq!(l_max, 100);
+    }
+
+    // ─── MinimizedRestoreState Unit Tests ─────────────────────────────────────
+
+    #[test]
+    fn restore_state_initially_minimized_triggers_restore_and_buries_on_unminimize() {
+        let (mut st, should_restore) = MinimizedRestoreState::new(true);
+        assert!(should_restore);
+        assert!(st.is_minimized());
+        assert!(!st.is_restore_failed());
+        assert_eq!(
+            st.phase(),
+            RestorePhase::Restoring {
+                attempts: 1,
+                ticks_waiting: 0
+            }
+        );
+
+        let out = st.on_tick(false, false);
+        assert!(out.minimized_changed);
+        assert!(!out.is_minimized);
+        assert!(out.bury_source_behind);
+        assert!(!out.trigger_restore_behind);
+        assert!(out.repaint_needed);
+        assert_eq!(st.phase(), RestorePhase::Normal);
+    }
+
+    #[test]
+    fn restore_state_minimized_during_pip_auto_restores_and_buries() {
+        let (mut st, should_restore) = MinimizedRestoreState::new(false);
+        assert!(!should_restore);
+        assert!(!st.is_minimized());
+
+        let min_out = st.on_tick(true, false);
+        assert!(min_out.minimized_changed);
+        assert!(min_out.is_minimized);
+        assert!(min_out.trigger_restore_behind);
+        assert!(!min_out.bury_source_behind);
+        assert!(min_out.repaint_needed);
+
+        // Next tick while still waiting does not spam restore calls
+        let wait_out = st.on_tick(true, false);
+        assert!(!wait_out.minimized_changed);
+        assert!(!wait_out.trigger_restore_behind);
+        assert!(!wait_out.repaint_needed);
+
+        // Once unminimized, buries source behind and resumes live
+        let res_out = st.on_tick(false, false);
+        assert!(res_out.minimized_changed);
+        assert!(!res_out.is_minimized);
+        assert!(res_out.bury_source_behind);
+        assert!(res_out.repaint_needed);
+    }
+
+    #[test]
+    fn restore_state_external_restore_after_failure_and_foreground_skips_bury() {
+        let (mut st, _) = MinimizedRestoreState::new(false);
+        let _ = st.on_tick(true, false);
+        // Advance until retry and then failure
+        for _ in 0..(AUTO_RESTORE_RETRY_TICKS * MAX_AUTO_RESTORE_ATTEMPTS) {
+            let _ = st.on_tick(true, false);
+        }
+        assert!(st.is_restore_failed());
+
+        // External restore after failure clears Failed and does NOT bury
+        let out = st.on_tick(false, false);
+        assert!(out.minimized_changed);
+        assert!(!out.is_minimized);
+        assert!(!out.bury_source_behind);
+        assert_eq!(st.phase(), RestorePhase::Normal);
+
+        // If source is foreground when unminimized, do NOT bury it
+        let _ = st.on_tick(true, false);
+        let fg_out = st.on_tick(false, true);
+        assert!(fg_out.minimized_changed);
+        assert!(!fg_out.bury_source_behind);
+    }
+
+    #[test]
+    fn restore_state_manual_focus_suppresses_bury() {
+        let (mut st, _) = MinimizedRestoreState::new(true);
+        st.on_manual_focus();
+        let out = st.on_tick(false, false);
+        assert!(out.minimized_changed);
+        assert!(!out.is_minimized);
+        assert!(!out.bury_source_behind);
+    }
+
+    #[test]
+    fn restore_state_repeated_spaced_cycles_stay_healthy() {
+        let (mut st, _) = MinimizedRestoreState::new(false);
+        for _ in 0..5 {
+            let min_out = st.on_tick(true, false);
+            assert!(min_out.trigger_restore_behind);
+            assert!(!st.is_restore_failed());
+            let res_out = st.on_tick(false, false);
+            assert!(!res_out.is_minimized);
+            for _ in 0..RAPID_MINIMIZE_WINDOW_TICKS {
+                let noop = st.on_tick(false, false);
+                assert!(!noop.minimized_changed);
+                assert!(!noop.trigger_restore_behind);
+            }
+        }
+        assert_eq!(st.phase(), RestorePhase::Normal);
+    }
+
+    #[test]
+    fn restore_state_rapid_minimize_loop_trips_circuit_breaker() {
+        let (mut st, _) = MinimizedRestoreState::new(false);
+        let mut tripped = false;
+        for _ in 0..(MAX_RAPID_MINIMIZE_CYCLES + 2) {
+            let min_out = st.on_tick(true, false);
+            if st.is_restore_failed() {
+                assert!(!min_out.trigger_restore_behind);
+                tripped = true;
+                break;
+            }
+            assert!(min_out.trigger_restore_behind);
+            let _ = st.on_tick(false, false);
+        }
+        assert!(tripped, "rapid minimize loop must trip circuit breaker to Failed");
+        // Additional ticks in Failed state remain silent no-ops
+        let idle = st.on_tick(true, false);
+        assert!(!idle.trigger_restore_behind);
+        assert!(!idle.repaint_needed);
+    }
+
+    #[test]
+    fn restore_state_retries_once_then_fails_and_manual_retry_resets() {
+        let (mut st, _) = MinimizedRestoreState::new(false);
+        let first = st.on_tick(true, false);
+        assert!(first.trigger_restore_behind);
+
+        // Wait until first retry fires
+        let mut retries = 0;
+        for _ in 0..AUTO_RESTORE_RETRY_TICKS {
+            if st.on_tick(true, false).trigger_restore_behind {
+                retries += 1;
+            }
+        }
+        assert_eq!(retries, 1);
+        assert_eq!(
+            st.phase(),
+            RestorePhase::Restoring {
+                attempts: 2,
+                ticks_waiting: 0
+            }
+        );
+
+        // Wait until Failed state
+        for _ in 0..(AUTO_RESTORE_RETRY_TICKS - 1) {
+            let o = st.on_tick(true, false);
+            assert!(!o.trigger_restore_behind);
+            assert!(!st.is_restore_failed());
+        }
+        let fail_out = st.on_tick(true, false);
+        assert!(st.is_restore_failed());
+        assert!(!fail_out.trigger_restore_behind);
+        assert!(fail_out.repaint_needed);
+
+        // Manual retry resets state cleanly
+        assert!(st.request_manual_restore(true));
+        assert_eq!(
+            st.phase(),
+            RestorePhase::Restoring {
+                attempts: 1,
+                ticks_waiting: 0
+            }
+        );
+    }
+
+    #[test]
+    fn restore_state_already_restored_is_noop() {
+        let (mut st, should_restore) = MinimizedRestoreState::new(false);
+        assert!(!should_restore);
+        assert!(!st.request_manual_restore(false));
+        for _ in 0..10 {
+            let out = st.on_tick(false, false);
+            assert!(!out.minimized_changed);
+            assert!(!out.trigger_restore_behind);
+            assert!(!out.bury_source_behind);
+            assert!(!out.repaint_needed);
+        }
+    }
+
+    // ─── Real Windows Win32 Integration Tests ─────────────────────────────────
+
+    mod win32_integration {
+        use super::*;
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Mutex,
+        };
+        use std::time::{Duration, Instant};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindow, GetWindowLongW, GWL_EXSTYLE, GW_HWNDNEXT, SW_MINIMIZE, WS_OVERLAPPEDWINDOW,
+        };
+
+        // Serialize Win32 window/foreground tests so parallel cargo test threads don't collide.
+        static WIN32_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+        struct TestWindow {
+            hwnd_raw: isize,
+            thread: Option<thread::JoinHandle<()>>,
+        }
+
+        impl TestWindow {
+            fn spawn(title: &str) -> Self {
+                let (tx, rx) = mpsc::channel::<isize>();
+                let title_owned = title.to_string();
+                let handle = thread::spawn(move || unsafe {
+                    unsafe extern "system" fn test_wnd_proc(
+                        hwnd: HWND,
+                        msg: u32,
+                        wparam: WPARAM,
+                        lparam: LPARAM,
+                    ) -> LRESULT {
+                        if msg == WM_DESTROY {
+                            PostQuitMessage(0);
+                            return LRESULT(0);
+                        }
+                        DefWindowProcW(hwnd, msg, wparam, lparam)
+                    }
+
+                    let hinst = GetModuleHandleW(None).expect("GetModuleHandleW");
+                    let class_name = w!("KoDeskPipTestSourceWnd");
+                    let wc = WNDCLASSW {
+                        lpfnWndProc: Some(test_wnd_proc),
+                        hInstance: hinst.into(),
+                        lpszClassName: class_name,
+                        ..Default::default()
+                    };
+                    let _ = RegisterClassW(&wc);
+
+                    let title_w: Vec<u16> = title_owned
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                    let hwnd = CreateWindowExW(
+                        Default::default(),
+                        class_name,
+                        windows::core::PCWSTR(title_w.as_ptr()),
+                        WS_OVERLAPPEDWINDOW,
+                        120,
+                        120,
+                        480,
+                        320,
+                        None,
+                        None,
+                        hinst,
+                        None,
+                    )
+                    .expect("CreateWindowExW test window");
+                    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+                    let _ = tx.send(hwnd.0 as isize);
+
+                    let mut msg = MSG::default();
+                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                });
+
+                let hwnd_raw = rx.recv().expect("test window hwnd");
+                Self {
+                    hwnd_raw,
+                    thread: Some(handle),
+                }
+            }
+
+            fn hwnd(&self) -> HWND {
+                HWND(self.hwnd_raw as *mut c_void)
+            }
+
+            fn destroy(mut self) {
+                unsafe {
+                    let h = self.hwnd();
+                    if IsWindow(h).as_bool() {
+                        let _ = PostMessageW(h, windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
+        }
+
+        impl Drop for TestWindow {
+            fn drop(&mut self) {
+                unsafe {
+                    let h = self.hwnd();
+                    if IsWindow(h).as_bool() {
+                        let _ = PostMessageW(h, windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
+                }
+                if let Some(t) = self.thread.take() {
+                    let _ = t.join();
+                }
+            }
+        }
+
+        unsafe fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
+            let start = Instant::now();
+            while start.elapsed() < timeout {
+                if pred() {
+                    return true;
+                }
+                thread::sleep(Duration::from_millis(40));
+            }
+            pred()
+        }
+
+        unsafe fn is_above_in_z_order(upper: HWND, lower: HWND) -> bool {
+            let mut cur = GetWindow(upper, GW_HWNDNEXT);
+            while let Ok(next) = cur {
+                if next.is_invalid() {
+                    return false;
+                }
+                if next == lower {
+                    return true;
+                }
+                cur = GetWindow(next, GW_HWNDNEXT);
+            }
+            false
+        }
+
+        #[test]
+        fn win32_auto_restores_minimized_source_during_dwm_pip_without_stealing_focus() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let anchor = TestWindow::spawn("KoDesk Test Anchor");
+                let src = TestWindow::spawn("KoDesk Test Source DWM");
+                let _ = SetForegroundWindow(anchor.hwnd());
+                let fg_anchor_ok = GetForegroundWindow() == anchor.hwnd();
+
+                let events: Arc<Mutex<Vec<(String, bool)>>> = Arc::new(Mutex::new(Vec::new()));
+                let events_cb = events.clone();
+                let on_event: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |k, v| {
+                    events_cb.lock().unwrap().push((k.to_string(), v));
+                });
+
+                let (pip, _, _, initially_min, engine, _) = spawn_dwm_pip_window(
+                    src.hwnd_raw,
+                    "notepad.exe".to_string(),
+                    "KoDesk Test Source DWM".to_string(),
+                    "dwm".to_string(),
+                    360,
+                    1.0,
+                    false,
+                    0,
+                    on_event,
+                )
+                .expect("spawn_dwm_pip_window");
+                assert_eq!(engine, "dwm");
+                assert!(!initially_min);
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+
+                // Minimize source window after PiP is active — NO manual click performed!
+                let _ = ShowWindowAsync(src.hwnd(), SW_MINIMIZE);
+                assert!(
+                    wait_until(Duration::from_secs(2), || IsIconic(src.hwnd()).as_bool()),
+                    "source window did not minimize"
+                );
+
+                // Verify KoDesk automatically restores source behind PiP
+                assert!(
+                    wait_until(Duration::from_secs(3), || !IsIconic(src.hwnd()).as_bool()),
+                    "source window was NOT automatically restored behind PiP"
+                );
+
+                // Foreground ownership check
+                let fg_after = GetForegroundWindow();
+                assert_ne!(
+                    fg_after,
+                    src.hwnd(),
+                    "automatic background restore must NOT steal foreground focus to source"
+                );
+                if fg_anchor_ok {
+                    assert_eq!(
+                        fg_after,
+                        anchor.hwnd(),
+                        "anchor window should retain foreground focus"
+                    );
+                }
+
+                // PiP must remain topmost and above source in Z-order
+                let ex_style = GetWindowLongW(pip_hwnd, GWL_EXSTYLE) as u32;
+                assert_ne!(ex_style & WS_EX_TOPMOST.0, 0, "PiP window must stay WS_EX_TOPMOST");
+                assert!(
+                    is_above_in_z_order(pip_hwnd, src.hwnd()),
+                    "PiP window must stay above restored source window in Z-order"
+                );
+
+                let _ = pip.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                src.destroy();
+                anchor.destroy();
+            }
+        }
+
+        #[test]
+        fn win32_initially_minimized_source_auto_restores_behind_pip() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let anchor = TestWindow::spawn("KoDesk Test Anchor InitMin");
+                let src = TestWindow::spawn("KoDesk Test Initially Minimized");
+                let _ = ShowWindowAsync(src.hwnd(), SW_MINIMIZE);
+                assert!(wait_until(Duration::from_secs(2), || {
+                    IsIconic(src.hwnd()).as_bool()
+                }));
+                let _ = SetForegroundWindow(anchor.hwnd());
+                let fg_before = GetForegroundWindow();
+                eprintln!(
+                    "InitMin fg_before={fg_before:?} anchor={:?} src={:?}",
+                    anchor.hwnd(),
+                    src.hwnd()
+                );
+
+                let resumed = Arc::new(AtomicBool::new(false));
+                let resumed_cb = resumed.clone();
+                let on_event: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |k, v| {
+                    if k == "minimized" && !v {
+                        resumed_cb.store(true, Ordering::Release);
+                    }
+                });
+
+                let (pip, _, _, initially_min, _, _) = spawn_dwm_pip_window(
+                    src.hwnd_raw,
+                    "notepad.exe".to_string(),
+                    "KoDesk Test Initially Minimized".to_string(),
+                    "dwm".to_string(),
+                    360,
+                    1.0,
+                    false,
+                    0,
+                    on_event,
+                )
+                .expect("spawn_dwm_pip_window");
+                assert!(initially_min);
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+
+                assert!(
+                    wait_until(Duration::from_secs(3), || !IsIconic(src.hwnd()).as_bool()),
+                    "initially minimized source window did not auto-restore"
+                );
+                assert!(
+                    wait_until(Duration::from_secs(2), || resumed.load(Ordering::Acquire)),
+                    "expected minimized=false event after auto-restore"
+                );
+                let fg_after = GetForegroundWindow();
+                eprintln!("InitMin fg_after={fg_after:?}");
+                if fg_before != src.hwnd() {
+                    assert_ne!(
+                        fg_after,
+                        src.hwnd(),
+                        "automatic background restore must NOT steal foreground focus to source"
+                    );
+                }
+
+                let _ = pip.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                src.destroy();
+                anchor.destroy();
+            }
+        }
+
+        #[test]
+        fn win32_multiple_simultaneous_pip_sessions_restore_independently() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let src1 = TestWindow::spawn("KoDesk Test Multi 1");
+                let src2 = TestWindow::spawn("KoDesk Test Multi 2");
+                let noop: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(|_, _| {});
+
+                let (pip1, _, _, _, _, _) = spawn_dwm_pip_window(
+                    src1.hwnd_raw,
+                    "notepad.exe".to_string(),
+                    "Multi 1".to_string(),
+                    "dwm".to_string(),
+                    320,
+                    1.0,
+                    false,
+                    0,
+                    noop.clone(),
+                )
+                .expect("spawn pip1");
+                let (pip2, _, _, _, _, _) = spawn_dwm_pip_window(
+                    src2.hwnd_raw,
+                    "notepad.exe".to_string(),
+                    "Multi 2".to_string(),
+                    "dwm".to_string(),
+                    320,
+                    1.0,
+                    false,
+                    1,
+                    noop,
+                )
+                .expect("spawn pip2");
+
+                let _ = ShowWindowAsync(src1.hwnd(), SW_MINIMIZE);
+                let _ = ShowWindowAsync(src2.hwnd(), SW_MINIMIZE);
+
+                assert!(
+                    wait_until(Duration::from_secs(3), || {
+                        !IsIconic(src1.hwnd()).as_bool() && !IsIconic(src2.hwnd()).as_bool()
+                    }),
+                    "both simultaneous PiP source windows must auto-restore independently"
+                );
+
+                let p1_hwnd = HWND(pip1.hwnd_raw as *mut c_void);
+                let p2_hwnd = HWND(pip2.hwnd_raw as *mut c_void);
+                let _ = pip1.send(PipCommand::Close);
+                let _ = pip2.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || {
+                    !IsWindow(p1_hwnd).as_bool() && !IsWindow(p2_hwnd).as_bool()
+                });
+                src1.destroy();
+                src2.destroy();
+            }
+        }
+
+        #[test]
+        fn win32_source_closed_cleans_up_pip_session() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let src = TestWindow::spawn("KoDesk Test Close Cleanup");
+                let closed = Arc::new(AtomicBool::new(false));
+                let closed_cb = closed.clone();
+                let on_event: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |k, v| {
+                    if k == "closed" && v {
+                        closed_cb.store(true, Ordering::Release);
+                    }
+                });
+
+                let (pip, _, _, _, _, _) = spawn_dwm_pip_window(
+                    src.hwnd_raw,
+                    "notepad.exe".to_string(),
+                    "Close Cleanup".to_string(),
+                    "dwm".to_string(),
+                    320,
+                    1.0,
+                    false,
+                    0,
+                    on_event,
+                )
+                .expect("spawn_dwm_pip_window");
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+
+                src.destroy();
+
+                assert!(
+                    wait_until(Duration::from_secs(2), || closed.load(Ordering::Acquire)),
+                    "PiP session did not emit closed event after source window closed"
+                );
+                assert!(
+                    wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool()),
+                    "PiP HWND was not destroyed after source window closed"
+                );
+            }
+        }
+
+        #[test]
+        fn win32_wgc_auto_restores_minimized_source() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let anchor = TestWindow::spawn("KoDesk Test Anchor WGC");
+                let src = TestWindow::spawn("KoDesk Test WGC Auto Restore");
+                let _ = SetForegroundWindow(anchor.hwnd());
+                let fg_before = GetForegroundWindow();
+                let noop: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(|_, _| {});
+                let (pip, _, _, _, active_engine, fallback) = spawn_dwm_pip_window(
+                    src.hwnd_raw,
+                    "chrome.exe".to_string(),
+                    "KoDesk Test WGC Auto Restore".to_string(),
+                    "wgc".to_string(),
+                    360,
+                    1.0,
+                    false,
+                    0,
+                    noop,
+                )
+                .expect("spawn WGC pip");
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+                eprintln!(
+                    "WGC test active_engine={active_engine} fallback={fallback:?} fg_before={fg_before:?} anchor={:?} src={:?}",
+                    anchor.hwnd(),
+                    src.hwnd()
+                );
+
+                let _ = ShowWindowAsync(src.hwnd(), SW_MINIMIZE);
+                assert!(wait_until(Duration::from_secs(2), || {
+                    IsIconic(src.hwnd()).as_bool()
+                }));
+                assert!(
+                    wait_until(Duration::from_secs(3), || !IsIconic(src.hwnd()).as_bool()),
+                    "WGC PiP source window did not auto-restore"
+                );
+                let fg_after = GetForegroundWindow();
+                eprintln!("WGC test fg_after={fg_after:?}");
+                if fg_before != src.hwnd() {
+                    assert_ne!(
+                        fg_after,
+                        src.hwnd(),
+                        "WGC automatic background restore must NOT steal foreground focus to source"
+                    );
+                }
+
+                let _ = pip.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                src.destroy();
+                anchor.destroy();
+            }
+        }
+
+        struct ExternalTestWindow {
+            child: std::process::Child,
+            hwnd_raw: isize,
+        }
+
+        impl ExternalTestWindow {
+            fn spawn(title: &str) -> Self {
+                use std::io::{BufRead, BufReader};
+                use std::process::{Command, Stdio};
+
+                let script = format!(
+                    "Add-Type -AssemblyName System.Windows.Forms; \
+                     $f = New-Object System.Windows.Forms.Form; \
+                     $f.Text = '{}'; $f.Width = 420; $f.Height = 280; \
+                     $f.StartPosition = 'Manual'; $f.Left = 180; $f.Top = 180; \
+                     $f.Show(); \
+                     [Console]::Out.WriteLine($f.Handle.ToInt64()); \
+                     [Console]::Out.Flush(); \
+                     [System.Windows.Forms.Application]::Run($f);",
+                    title.replace('\'', "''")
+                );
+                let mut child = Command::new("powershell.exe")
+                    .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+                    .stdout(Stdio::piped())
+                    .stdin(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .expect("spawn external PowerShell WinForms window");
+
+                let stdout = child.stdout.take().expect("child stdout");
+                let mut line = String::new();
+                BufReader::new(stdout)
+                    .read_line(&mut line)
+                    .expect("read external window HWND");
+                let hwnd_raw: isize = line
+                    .trim()
+                    .parse()
+                    .expect("parse external window HWND");
+
+                Self { child, hwnd_raw }
+            }
+
+            fn hwnd(&self) -> HWND {
+                HWND(self.hwnd_raw as *mut c_void)
+            }
+        }
+
+        impl Drop for ExternalTestWindow {
+            fn drop(&mut self) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+
+        #[test]
+        fn win32_cross_process_auto_restore_preserves_foreground_focus() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let ext = ExternalTestWindow::spawn("KoDesk External PiP Test");
+                assert!(
+                    wait_until(Duration::from_secs(3), || IsWindow(ext.hwnd()).as_bool()),
+                    "external test window did not appear"
+                );
+
+                let noop: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(|_, _| {});
+                let (pip, _, _, initially_min, engine, _) = spawn_dwm_pip_window(
+                    ext.hwnd_raw,
+                    "powershell.exe".to_string(),
+                    "KoDesk External PiP Test".to_string(),
+                    "dwm".to_string(),
+                    360,
+                    1.0,
+                    false,
+                    0,
+                    noop,
+                )
+                .expect("spawn_dwm_pip_window for external window");
+                assert_eq!(engine, "dwm");
+                assert!(!initially_min);
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+
+                // Minimize external window and capture foreground ownership before auto-restore
+                let _ = ShowWindowAsync(ext.hwnd(), SW_MINIMIZE);
+                assert!(
+                    wait_until(Duration::from_secs(3), || IsIconic(ext.hwnd()).as_bool()),
+                    "external window did not minimize"
+                );
+                let fg_before = GetForegroundWindow();
+
+                // KoDesk must automatically restore external window behind PiP without any click
+                assert!(
+                    wait_until(Duration::from_secs(4), || !IsIconic(ext.hwnd()).as_bool()),
+                    "external window was NOT automatically restored behind PiP"
+                );
+
+                let fg_after = GetForegroundWindow();
+                eprintln!(
+                    "CrossProc fg_before={fg_before:?} fg_after={fg_after:?} ext={:?}",
+                    ext.hwnd()
+                );
+                assert_ne!(
+                    fg_after,
+                    ext.hwnd(),
+                    "automatic background restore must NOT steal foreground focus to external source"
+                );
+                assert_eq!(
+                    fg_after, fg_before,
+                    "foreground window must remain unchanged across cross-process background restore"
+                );
+
+                let ex_style = GetWindowLongW(pip_hwnd, GWL_EXSTYLE) as u32;
+                assert_ne!(ex_style & WS_EX_TOPMOST.0, 0, "PiP window must stay WS_EX_TOPMOST");
+                assert!(
+                    is_above_in_z_order(pip_hwnd, ext.hwnd()),
+                    "PiP window must stay above restored external window in Z-order"
+                );
+
+                let _ = pip.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                drop(ext);
+            }
+        }
     }
 }

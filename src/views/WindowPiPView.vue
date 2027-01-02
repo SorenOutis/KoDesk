@@ -197,7 +197,7 @@ async function stopAll() {
           >
             <div class="flex items-center gap-1.5">
               <AlertTriangle :size="12" />
-              <span>Source is minimized — live frames paused.</span>
+              <span>Restoring source in background...</span>
             </div>
             <button class="btn px-2 py-0.5 text-[11px]" @click="restoreBehind(s.id)">
               Restore Behind
