@@ -6,8 +6,8 @@ use rusqlite::{params, Connection};
 use uuid::Uuid;
 
 use crate::storage::models::{
-    AppSettings, IntegrationConfigRecord, RecentTargetRecord, ShortcutBinding,
-    WidgetInstanceRecord, WorkspaceItemRecord, WorkspaceRecord,
+    AppSettings, HiddenWindowRecoveryRecord, IntegrationConfigRecord, RecentTargetRecord,
+    ShortcutBinding, WidgetInstanceRecord, WorkspaceItemRecord, WorkspaceRecord,
 };
 
 const MIGRATION_001: &str = include_str!("001_initial.sql");
@@ -502,6 +502,69 @@ impl Database {
             .map_err(|e| e.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
     }
+
+    pub fn save_hidden_window_recovery(
+        &self,
+        rec: &HiddenWindowRecoveryRecord,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT OR REPLACE INTO hidden_window_recovery
+             (hwnd, pid, orig_x, orig_y, orig_w, orig_h, was_maximized, was_minimized, saved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                rec.hwnd as i64,
+                rec.pid as i64,
+                rec.orig_x,
+                rec.orig_y,
+                rec.orig_w,
+                rec.orig_h,
+                if rec.was_maximized { 1 } else { 0 },
+                if rec.was_minimized { 1 } else { 0 },
+                rec.saved_at,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn remove_hidden_window_recovery(&self, hwnd: isize) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute(
+            "DELETE FROM hidden_window_recovery WHERE hwnd = ?1",
+            params![hwnd as i64],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn list_hidden_window_recoveries(
+        &self,
+    ) -> Result<Vec<HiddenWindowRecoveryRecord>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT hwnd, pid, orig_x, orig_y, orig_w, orig_h, was_maximized, was_minimized, saved_at
+                 FROM hidden_window_recovery",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(HiddenWindowRecoveryRecord {
+                    hwnd: r.get::<_, i64>(0)? as isize,
+                    pid: r.get::<_, i64>(1)? as u32,
+                    orig_x: r.get(2)?,
+                    orig_y: r.get(3)?,
+                    orig_w: r.get(4)?,
+                    orig_h: r.get(5)?,
+                    was_maximized: r.get::<_, i64>(6)? != 0,
+                    was_minimized: r.get::<_, i64>(7)? != 0,
+                    saved_at: r.get(8)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
 }
 
 #[cfg(test)]
@@ -556,5 +619,36 @@ mod tests {
     fn protects_preset_workspaces_from_deletion() {
         let db = Database::open_in_memory().unwrap();
         assert!(db.delete_workspace("preset-development").is_err());
+    }
+
+    #[test]
+    fn persists_and_clears_hidden_window_recovery_records() {
+        let db = Database::open_in_memory().unwrap();
+        assert!(db.list_hidden_window_recoveries().unwrap().is_empty());
+
+        let rec = HiddenWindowRecoveryRecord {
+            hwnd: 0x12345,
+            pid: 9876,
+            orig_x: 100,
+            orig_y: 120,
+            orig_w: 800,
+            orig_h: 600,
+            was_maximized: true,
+            was_minimized: false,
+            saved_at: Utc::now().to_rfc3339(),
+        };
+        db.save_hidden_window_recovery(&rec).unwrap();
+
+        let list = db.list_hidden_window_recoveries().unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].hwnd, 0x12345);
+        assert_eq!(list[0].pid, 9876);
+        assert_eq!(list[0].orig_x, 100);
+        assert_eq!(list[0].orig_w, 800);
+        assert!(list[0].was_maximized);
+        assert!(!list[0].was_minimized);
+
+        db.remove_hidden_window_recovery(0x12345).unwrap();
+        assert!(db.list_hidden_window_recoveries().unwrap().is_empty());
     }
 }

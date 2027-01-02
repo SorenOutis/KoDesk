@@ -49,6 +49,10 @@ export interface PipSessionInfo {
   interactive: boolean;
   visible: boolean;
   isMinimized: boolean;
+  hiddenMode: boolean;
+  lifecycleState: string;
+  hiddenFallbackReason?: string | null;
+  inputCapability: string;
   fallbackReason?: string | null;
 }
 

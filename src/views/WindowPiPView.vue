@@ -88,6 +88,35 @@ async function restoreBehind(id: string) {
   }
 }
 
+async function toggleHiddenMode(s: PipSessionInfo) {
+  actionError.value = null;
+  try {
+    await ipc.setPipHiddenMode(s.id, !s.hiddenMode);
+    await store.refreshPip();
+  } catch (err) {
+    actionError.value = err instanceof Error ? err.message : String(err);
+  }
+}
+
+function lifecycleLabel(s: PipSessionInfo): string | null {
+  switch (s.lifecycleState) {
+    case 'hiding':
+      return 'Hiding source...';
+    case 'hidden_passive':
+      return 'Source hidden';
+    case 'hidden_interactive':
+      return 'Source hidden · Interactive mode';
+    case 'compatibility_fallback':
+      return s.hiddenFallbackReason
+        ? `Capture unavailable while hidden: ${s.hiddenFallbackReason}`
+        : 'Capture unavailable while hidden — running in background';
+    case 'restoring':
+      return 'Restoring source...';
+    default:
+      return null;
+  }
+}
+
 async function toggleLock(s: PipSessionInfo) {
   await ipc.updatePipSession({ id: s.id, locked: !s.locked });
   await store.refreshPip();
@@ -204,7 +233,27 @@ async function stopAll() {
             </button>
           </div>
 
+          <div
+            v-else-if="lifecycleLabel(s)"
+            class="mt-2 flex items-center justify-between gap-2 text-[11px]"
+            :style="{
+              color:
+                s.lifecycleState === 'compatibility_fallback'
+                  ? 'var(--warning)'
+                  : 'var(--text-secondary)',
+            }"
+          >
+            <span>{{ lifecycleLabel(s) }}</span>
+          </div>
+
           <div class="mt-3 flex flex-wrap items-center gap-1.5">
+            <button
+              class="btn px-2 py-1 text-xs"
+              :class="s.hiddenMode ? 'btn-primary' : ''"
+              @click="toggleHiddenMode(s)"
+            >
+              <span>{{ s.hiddenMode ? 'Source Hidden' : 'Hide Source' }}</span>
+            </button>
             <button
               class="btn px-2 py-1 text-xs"
               :class="s.interactive ? 'btn-primary' : ''"

@@ -101,3 +101,17 @@ pub struct IntegrationConfigRecord {
     pub config_json: String,
     pub updated_at: String,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HiddenWindowRecoveryRecord {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub orig_x: i32,
+    pub orig_y: i32,
+    pub orig_w: i32,
+    pub orig_h: i32,
+    pub was_maximized: bool,
+    pub was_minimized: bool,
+    pub saved_at: String,
+}

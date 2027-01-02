@@ -5,8 +5,12 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
-use crate::platform::windows::pip_dwm::{spawn_dwm_pip_window, PipCommand, PipWindowHandle};
+use crate::platform::windows::pip_dwm::{
+    spawn_dwm_pip_window_with_lifecycle, PipCommand, PipWindowHandle,
+};
 use crate::platform::windows::pip_wgc::recommended_engine_for_process;
+use crate::platform::windows::source_lifecycle::classify_input_capability;
+use crate::storage::Database;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -23,6 +27,10 @@ pub struct PipSessionInfo {
     pub interactive: bool,
     pub visible: bool,
     pub is_minimized: bool,
+    pub hidden_mode: bool,
+    pub lifecycle_state: String,
+    pub hidden_fallback_reason: Option<String>,
+    pub input_capability: String,
     pub fallback_reason: Option<String>,
 }
 
@@ -34,19 +42,21 @@ struct ActiveSession {
 pub struct PipSessionManager {
     sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
     all_visible: Arc<Mutex<bool>>,
+    db: Option<Arc<Database>>,
 }
 
 impl Default for PipSessionManager {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
 impl PipSessionManager {
-    pub fn new() -> Self {
+    pub fn new(db: Option<Arc<Database>>) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             all_visible: Arc::new(Mutex::new(true)),
+            db,
         }
     }
 
@@ -126,8 +136,35 @@ impl PipSessionManager {
             requested_engine
         };
 
+        let sessions_lc = self.sessions.clone();
+        let app_lc = app.clone();
+        let id_lc = session_id.clone();
+        let lifecycle_cb: Arc<dyn Fn(bool, &str, Option<&str>) + Send + Sync> =
+            Arc::new(move |hidden_mode, state, reason| {
+                let changed = {
+                    let mut map = sessions_lc.lock().unwrap();
+                    if let Some(entry) = map.get_mut(&id_lc) {
+                        entry.info.hidden_mode = hidden_mode;
+                        entry.info.lifecycle_state = state.to_string();
+                        entry.info.hidden_fallback_reason = reason.map(|r| r.to_string());
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
+                    let snapshot: Vec<PipSessionInfo> = sessions_lc
+                        .lock()
+                        .unwrap()
+                        .values()
+                        .map(|s| s.info.clone())
+                        .collect();
+                    let _ = app_lc.emit("pip://updated", snapshot);
+                }
+            });
+
         let (handle, actual_w, actual_h, is_min, active_engine, fallback_reason) =
-            spawn_dwm_pip_window(
+            spawn_dwm_pip_window_with_lifecycle(
                 source_hwnd,
                 process_name.clone(),
                 title.clone(),
@@ -136,9 +173,14 @@ impl PipSessionManager {
                 opacity,
                 locked,
                 offset_index,
+                self.db.clone(),
                 callback,
+                Some(lifecycle_cb),
             )?;
 
+        let input_capability = classify_input_capability(&process_name, false)
+            .as_str()
+            .to_string();
         let info = PipSessionInfo {
             id: session_id.clone(),
             source_hwnd,
@@ -152,6 +194,14 @@ impl PipSessionManager {
             interactive: false,
             visible: true,
             is_minimized: is_min,
+            hidden_mode: false,
+            lifecycle_state: if is_min {
+                "restoring".to_string()
+            } else {
+                "visible".to_string()
+            },
+            hidden_fallback_reason: None,
+            input_capability,
             fallback_reason,
         };
 
@@ -223,6 +273,31 @@ impl PipSessionManager {
         entry.handle.send(PipCommand::RestoreBehind)
     }
 
+    pub fn set_hidden_mode(
+        &self,
+        app: &AppHandle,
+        id: &str,
+        hidden: bool,
+    ) -> Result<PipSessionInfo, String> {
+        let updated = {
+            let mut map = self.sessions.lock().unwrap();
+            let entry = map
+                .get_mut(id)
+                .ok_or_else(|| "PiP session not found.".to_string())?;
+            entry.info.hidden_mode = hidden;
+            entry.info.lifecycle_state = if hidden {
+                "hiding".to_string()
+            } else {
+                "visible".to_string()
+            };
+            entry.info.hidden_fallback_reason = None;
+            entry.handle.send(PipCommand::SetHiddenMode(hidden))?;
+            entry.info.clone()
+        };
+        let _ = app.emit("pip://updated", self.list());
+        Ok(updated)
+    }
+
     pub fn stop(&self, app: &AppHandle, id: &str) -> Result<(), String> {
         let entry = self.sessions.lock().unwrap().remove(id);
         if let Some(s) = entry {
@@ -237,8 +312,13 @@ impl PipSessionManager {
             let mut map = self.sessions.lock().unwrap();
             map.drain().map(|(_, v)| v).collect()
         };
+        let had_hidden = entries.iter().any(|s| s.info.hidden_mode);
         for s in entries {
             let _ = s.handle.send(PipCommand::Close);
+        }
+        // Allow PiP threads a brief window to synchronously restore hidden windows before exit.
+        if had_hidden {
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
         if let Some(a) = app {
             let _ = a.emit("pip://updated", Vec::<PipSessionInfo>::new());

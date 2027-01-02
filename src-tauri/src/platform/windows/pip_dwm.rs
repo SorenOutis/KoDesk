@@ -41,6 +41,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::platform::windows::filter::{clamp_to_work_area, fit_aspect_ratio};
 use crate::platform::windows::monitors::primary_monitor_work_area;
 use crate::platform::windows::pip_wgc::WgcRenderer;
+use crate::platform::windows::source_lifecycle::{
+    apply_hidden_mode, is_rect_offscreen, restore_from_hidden_mode, virtual_screen_bounds,
+    SourceLifecycleManager, SourceLifecyclePhase, TaskbarController,
+};
+use crate::storage::Database;
 
 pub const HEADER_HEIGHT: i32 = 28;
 const BTN_WIDTH: i32 = 28;
@@ -273,6 +278,7 @@ const MENU_OPACITY_100: u32 = 1006;
 const MENU_OPACITY_85: u32 = 1007;
 const MENU_OPACITY_65: u32 = 1008;
 const MENU_CLOSE: u32 = 1009;
+const MENU_HIDDEN_MODE: u32 = 1010;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderHit {
@@ -494,6 +500,7 @@ pub enum PipCommand {
     SetVisible(bool),
     FocusSource,
     RestoreBehind,
+    SetHiddenMode(bool),
     Close,
 }
 
@@ -532,9 +539,13 @@ struct WindowState {
     visible: bool,
     cmd_rx: mpsc::Receiver<PipCommand>,
     on_event: Arc<dyn Fn(&str, bool) + Send + Sync>,
+    on_lifecycle: Option<Arc<dyn Fn(bool, &str, Option<&str>) + Send + Sync>>,
     last_minimized: bool,
     has_first_frame: bool,
-    restore_state: MinimizedRestoreState,
+    lifecycle: SourceLifecycleManager,
+    taskbar: Option<TaskbarController>,
+    recovery_db: Option<Arc<Database>>,
+    last_wgc_frame_at: std::time::Instant,
     wheel_accum_x: i32,
     wheel_accum_y: i32,
 }
@@ -554,6 +565,35 @@ pub fn spawn_dwm_pip_window(
     initial_locked: bool,
     offset_index: i32,
     on_event: Arc<dyn Fn(&str, bool) + Send + Sync>,
+) -> Result<(PipWindowHandle, i32, i32, bool, String, Option<String>), String> {
+    spawn_dwm_pip_window_with_lifecycle(
+        source_hwnd_raw,
+        process_name,
+        title,
+        requested_engine,
+        initial_width,
+        initial_opacity,
+        initial_locked,
+        offset_index,
+        None,
+        on_event,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_dwm_pip_window_with_lifecycle(
+    source_hwnd_raw: isize,
+    process_name: String,
+    title: String,
+    requested_engine: String,
+    initial_width: i32,
+    initial_opacity: f64,
+    initial_locked: bool,
+    offset_index: i32,
+    recovery_db: Option<Arc<Database>>,
+    on_event: Arc<dyn Fn(&str, bool) + Send + Sync>,
+    on_lifecycle: Option<Arc<dyn Fn(bool, &str, Option<&str>) + Send + Sync>>,
 ) -> Result<(PipWindowHandle, i32, i32, bool, String, Option<String>), String> {
     let (ready_tx, ready_rx) =
         mpsc::channel::<Result<(isize, i32, i32, bool, String, Option<String>), String>>();
@@ -681,7 +721,8 @@ pub fn spawn_dwm_pip_window(
 
         let opacity = initial_opacity.clamp(0.3, 1.0);
         let using_wgc = wgc_opt.is_some();
-        let (restore_state, should_restore_now) = MinimizedRestoreState::new(is_min);
+        let (lifecycle, should_restore_now) = SourceLifecycleManager::new(is_min);
+        let taskbar = TaskbarController::new().ok();
 
         STATE.with(|s| {
             *s.borrow_mut() = Some(WindowState {
@@ -698,9 +739,13 @@ pub fn spawn_dwm_pip_window(
                 visible: true,
                 cmd_rx,
                 on_event: on_event.clone(),
+                on_lifecycle,
                 last_minimized: is_min,
                 has_first_frame,
-                restore_state,
+                lifecycle,
+                taskbar,
+                recovery_db,
+                last_wgc_frame_at: std::time::Instant::now(),
                 wheel_accum_x: 0,
                 wheel_accum_y: 0,
             });
@@ -883,14 +928,125 @@ unsafe fn bury_source_behind(source_hwnd: HWND, pip_hwnd: HWND) {
     }
 }
 
+unsafe fn emit_lifecycle_update() {
+    let payload = STATE.with(|s| {
+        s.try_borrow().ok().and_then(|g| {
+            g.as_ref().map(|st| {
+                (
+                    st.on_lifecycle.clone(),
+                    st.lifecycle.is_hidden_mode(),
+                    st.lifecycle.phase().as_str(),
+                    st.lifecycle.fallback_reason().map(|r| r.to_string()),
+                )
+            })
+        })
+    });
+    if let Some((Some(cb), hidden_mode, state_str, reason)) = payload {
+        cb(hidden_mode, state_str, reason.as_deref());
+    }
+}
+
+unsafe fn enable_hidden_mode(pip_hwnd: HWND) {
+    let (src_hwnd, should_hide, taskbar_present) = STATE.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                let req = st.lifecycle.request_hide();
+                return (Some(st.source_hwnd), req, st.taskbar.is_some());
+            }
+        }
+        (None, false, false)
+    });
+    let Some(src) = src_hwnd else {
+        return;
+    };
+    if !should_hide {
+        emit_lifecycle_update();
+        return;
+    }
+
+    let _ = taskbar_present;
+    let res = STATE.with(|s| {
+        if let Ok(guard) = s.try_borrow() {
+            if let Some(st) = guard.as_ref() {
+                return apply_hidden_mode(src, pip_hwnd, st.taskbar.as_ref());
+            }
+        }
+        Err("PiP state unavailable.".to_string())
+    });
+
+    match res {
+        Ok(snap) => {
+            let db_opt = STATE.with(|s| {
+                if let Ok(mut guard) = s.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.lifecycle.mark_hide_succeeded(snap.clone());
+                        st.last_minimized = false;
+                        return st.recovery_db.clone();
+                    }
+                }
+                None
+            });
+            if let Some(db) = db_opt {
+                if let Err(e) = db.save_hidden_window_recovery(&snap.to_recovery_record()) {
+                    eprintln!("KoDesk PiP: failed to persist hidden recovery record: {}", e);
+                }
+            }
+        }
+        Err(err) => {
+            STATE.with(|s| {
+                if let Ok(mut guard) = s.try_borrow_mut() {
+                    if let Some(st) = guard.as_mut() {
+                        st.lifecycle.mark_hide_failed(err);
+                    }
+                }
+            });
+        }
+    }
+    let _ = InvalidateRect(pip_hwnd, None, true);
+    emit_lifecycle_update();
+}
+
+unsafe fn disable_hidden_mode(pip_hwnd: HWND, activate: bool, sync_move: bool) {
+    let extracted = STATE.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                let _ = st.lifecycle.request_unhide();
+                let snap = st.lifecycle.take_snapshot();
+                return Some((snap, st.recovery_db.clone()));
+            }
+        }
+        None
+    });
+    if let Some((Some(snap), db_opt)) = extracted {
+        STATE.with(|s| {
+            if let Ok(guard) = s.try_borrow() {
+                if let Some(st) = guard.as_ref() {
+                    let _ = restore_from_hidden_mode(
+                        &snap,
+                        pip_hwnd,
+                        st.taskbar.as_ref(),
+                        activate,
+                        sync_move,
+                    );
+                }
+            }
+        });
+        if let Some(db) = db_opt {
+            let _ = db.remove_hidden_window_recovery(snap.hwnd);
+        }
+    }
+    let _ = InvalidateRect(pip_hwnd, None, true);
+    emit_lifecycle_update();
+}
+
 unsafe fn request_manual_restore_behind(pip_hwnd: HWND) {
     let src_opt = STATE.with(|s| {
         if let Ok(mut guard) = s.try_borrow_mut() {
             if let Some(st) = guard.as_mut() {
                 if IsIconic(st.source_hwnd).as_bool()
-                    && st.restore_state.request_manual_restore(true)
+                    && st.lifecycle.request_manual_restore(true)
                 {
-                    st.last_minimized = st.restore_state.is_minimized();
+                    st.last_minimized = st.lifecycle.is_minimized();
                     return Some(st.source_hwnd);
                 }
             }
@@ -903,15 +1059,22 @@ unsafe fn request_manual_restore_behind(pip_hwnd: HWND) {
     }
 }
 
-unsafe fn focus_source_with_state(src: HWND) {
-    STATE.with(|s| {
+unsafe fn focus_source_with_state(pip_hwnd: HWND, src: HWND) {
+    let had_hidden_snap = STATE.with(|s| {
         if let Ok(mut guard) = s.try_borrow_mut() {
             if let Some(st) = guard.as_mut() {
-                st.restore_state.on_manual_focus();
+                st.lifecycle.on_manual_focus();
+                return st.lifecycle.snapshot().is_some();
             }
         }
+        false
     });
-    focus_source(src);
+    if had_hidden_snap {
+        disable_hidden_mode(pip_hwnd, true, true);
+    } else {
+        focus_source(src);
+        emit_lifecycle_update();
+    }
 }
 
 unsafe fn toggle_interactive(hwnd: HWND) {
@@ -919,6 +1082,7 @@ unsafe fn toggle_interactive(hwnd: HWND) {
         if let Ok(mut guard) = s.try_borrow_mut() {
             if let Some(st) = guard.as_mut() {
                 st.interactive = !st.interactive;
+                st.lifecycle.set_interactive(st.interactive);
                 if !st.interactive {
                     st.wheel_accum_x = 0;
                     st.wheel_accum_y = 0;
@@ -935,6 +1099,7 @@ unsafe fn toggle_interactive(hwnd: HWND) {
     if let Some((cb, val)) = next_cb {
         cb("interactive", val);
     }
+    emit_lifecycle_update();
 }
 
 unsafe fn set_interactive(hwnd: HWND, enabled: bool) {
@@ -943,6 +1108,7 @@ unsafe fn set_interactive(hwnd: HWND, enabled: bool) {
             if let Some(st) = guard.as_mut() {
                 if st.interactive != enabled {
                     st.interactive = enabled;
+                    st.lifecycle.set_interactive(enabled);
                     if !enabled {
                         st.wheel_accum_x = 0;
                         st.wheel_accum_y = 0;
@@ -960,6 +1126,7 @@ unsafe fn set_interactive(hwnd: HWND, enabled: bool) {
     if let Some((cb, val)) = cb_opt {
         cb("interactive", val);
     }
+    emit_lifecycle_update();
 }
 
 unsafe fn source_capture_rect(src: HWND) -> Option<RECT> {
@@ -1253,7 +1420,7 @@ unsafe fn paint_pip_window(hwnd: HWND) {
     let w = rc.right - rc.left;
     let h = rc.bottom - rc.top;
 
-    let (title, is_min, restore_failed, locked, interactive, has_wgc, has_first_frame) =
+    let (title, is_min, restore_failed, lifecycle_phase, locked, interactive, has_wgc, has_first_frame) =
         STATE.with(|s| {
             s.try_borrow()
                 .ok()
@@ -1262,7 +1429,8 @@ unsafe fn paint_pip_window(hwnd: HWND) {
                         (
                             st.title.clone(),
                             st.last_minimized,
-                            st.restore_state.is_restore_failed(),
+                            st.lifecycle.is_restore_failed(),
+                            st.lifecycle.phase(),
                             st.locked,
                             st.interactive,
                             st.wgc.is_some(),
@@ -1270,7 +1438,18 @@ unsafe fn paint_pip_window(hwnd: HWND) {
                         )
                     })
                 })
-                .unwrap_or_else(|| ("PiP".to_string(), false, false, false, false, false, true))
+                .unwrap_or_else(|| {
+                    (
+                        "PiP".to_string(),
+                        false,
+                        false,
+                        SourceLifecyclePhase::Visible,
+                        false,
+                        false,
+                        false,
+                        true,
+                    )
+                })
         });
 
     // Only fill header when WGC child surface is active, unminimized, and has presented a frame.
@@ -1462,6 +1641,10 @@ unsafe fn paint_pip_window(hwnd: HWND) {
             "Source window is minimized\nClick here to retry restoring behind"
         } else if is_min {
             "Restoring source in background..."
+        } else if matches!(lifecycle_phase, SourceLifecyclePhase::Hiding { .. }) {
+            "Hiding source..."
+        } else if lifecycle_phase == SourceLifecyclePhase::CompatibilityFallback {
+            "Capture unavailable while hidden\nRunning in background-visible mode"
         } else {
             "Waiting for live frames...\nSource window may be occluded"
         };
@@ -1576,11 +1759,18 @@ unsafe fn process_commands(hwnd: HWND) {
                         .ok()
                         .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
                 }) {
-                    focus_source_with_state(src);
+                    focus_source_with_state(hwnd, src);
                 }
             }
             PipCommand::RestoreBehind => {
                 request_manual_restore_behind(hwnd);
+            }
+            PipCommand::SetHiddenMode(hidden) => {
+                if hidden {
+                    enable_hidden_mode(hwnd);
+                } else {
+                    disable_hidden_mode(hwnd, false, false);
+                }
             }
             PipCommand::Close => {
                 let _ = DestroyWindow(hwnd);
@@ -1593,14 +1783,21 @@ unsafe fn show_context_menu(hwnd: HWND) {
     let Ok(menu) = CreatePopupMenu() else {
         return;
     };
-    let (locked, interactive, opacity, is_min) = STATE.with(|s| {
+    let (locked, interactive, opacity, is_min, hidden_mode) = STATE.with(|s| {
         s.try_borrow()
             .ok()
             .and_then(|g| {
-                g.as_ref()
-                    .map(|st| (st.locked, st.interactive, st.opacity, st.last_minimized))
+                g.as_ref().map(|st| {
+                    (
+                        st.locked,
+                        st.interactive,
+                        st.opacity,
+                        st.last_minimized,
+                        st.lifecycle.is_hidden_mode(),
+                    )
+                })
             })
-            .unwrap_or((false, false, 1.0, false))
+            .unwrap_or((false, false, 1.0, false, false))
     });
 
     let _ = AppendMenuW(
@@ -1612,6 +1809,16 @@ unsafe fn show_context_menu(hwnd: HWND) {
         },
         MENU_INTERACTIVE as usize,
         w!("Interactive Mode (Control Inside)"),
+    );
+    let _ = AppendMenuW(
+        menu,
+        if hidden_mode {
+            MF_STRING | MF_CHECKED
+        } else {
+            MF_STRING
+        },
+        MENU_HIDDEN_MODE as usize,
+        w!("Hide Source Window (Fully Hidden)"),
     );
     if is_min {
         let _ = AppendMenuW(
@@ -1677,6 +1884,13 @@ unsafe fn show_context_menu(hwnd: HWND) {
 
     match chosen.0 as u32 {
         MENU_INTERACTIVE => toggle_interactive(hwnd),
+        MENU_HIDDEN_MODE => {
+            if hidden_mode {
+                disable_hidden_mode(hwnd, false, false);
+            } else {
+                enable_hidden_mode(hwnd);
+            }
+        }
         MENU_RESTORE_BEHIND => {
             request_manual_restore_behind(hwnd);
         }
@@ -1686,7 +1900,7 @@ unsafe fn show_context_menu(hwnd: HWND) {
                     .ok()
                     .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
             }) {
-                focus_source_with_state(src);
+                focus_source_with_state(hwnd, src);
             }
         }
         MENU_COMPACT => {
@@ -1774,6 +1988,7 @@ unsafe fn pump_wgc_frame(hwnd: HWND) {
         if let Ok(mut guard) = s.try_borrow_mut() {
             if let Some(st) = guard.as_mut() {
                 if let Some(resized_opt) = present_res {
+                    st.last_wgc_frame_at = std::time::Instant::now();
                     if let Some((nw, nh)) = resized_opt {
                         if nw > 200 && nh > 100 {
                             st.last_src_size = (nw, nh);
@@ -1861,7 +2076,7 @@ unsafe extern "system" fn pip_wnd_proc(
                             .ok()
                             .and_then(|g| g.as_ref().map(|st| st.source_hwnd))
                     }) {
-                        focus_source_with_state(src);
+                        focus_source_with_state(hwnd, src);
                     }
                 }
                 HeaderHit::ResizePreset => {
@@ -1899,7 +2114,7 @@ unsafe extern "system" fn pip_wnd_proc(
                                 g.as_ref().map(|st| {
                                     (
                                         st.last_minimized,
-                                        st.restore_state.is_restore_failed(),
+                                        st.lifecycle.is_restore_failed(),
                                         st.locked,
                                         st.interactive,
                                     )
@@ -2096,16 +2311,48 @@ unsafe extern "system" fn pip_wnd_proc(
                 };
 
                 if !IsWindow(source_hwnd).as_bool() {
+                    STATE.with(|s| {
+                        if let Ok(mut guard) = s.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                st.lifecycle.on_source_closed();
+                                if let Some(db) = st.recovery_db.clone() {
+                                    let _ = db.remove_hidden_window_recovery(source_hwnd.0 as isize);
+                                }
+                            }
+                        }
+                    });
                     let _ = DestroyWindow(hwnd);
                     return LRESULT(0);
                 }
 
                 let is_min = IsIconic(source_hwnd).as_bool();
                 let src_is_fg = GetForegroundWindow() == source_hwnd;
+                let mut is_offscreen = false;
+                let mut src_rect = RECT::default();
+                if GetWindowRect(source_hwnd, &mut src_rect).is_ok() {
+                    let vb = virtual_screen_bounds();
+                    is_offscreen = is_rect_offscreen(
+                        (src_rect.left, src_rect.top, src_rect.right, src_rect.bottom),
+                        vb,
+                    );
+                }
+                let capture_healthy = if let Some(t) = thumb_handle {
+                    DwmQueryThumbnailSourceSize(t)
+                        .map(|sz| sz.cx > 0 && sz.cy > 0)
+                        .unwrap_or(false)
+                } else {
+                    has_first_frame
+                };
+
                 let outcome = STATE.with(|s| {
                     if let Ok(mut guard) = s.try_borrow_mut() {
                         if let Some(st) = guard.as_mut() {
-                            let o = st.restore_state.on_tick(is_min, src_is_fg);
+                            let o = st.lifecycle.on_tick(
+                                is_min,
+                                src_is_fg,
+                                is_offscreen,
+                                capture_healthy,
+                            );
                             st.last_minimized = o.is_minimized;
                             return Some(o);
                         }
@@ -2121,6 +2368,12 @@ unsafe extern "system" fn pip_wnd_proc(
                 }
                 if outcome.bury_source_behind {
                     bury_source_behind(source_hwnd, hwnd);
+                }
+                if outcome.enter_hidden_mode {
+                    enable_hidden_mode(hwnd);
+                }
+                if outcome.exit_hidden_mode {
+                    disable_hidden_mode(hwnd, false, false);
                 }
                 if outcome.minimized_changed {
                     if let Some(t) = thumb_handle {
@@ -2149,6 +2402,9 @@ unsafe extern "system" fn pip_wnd_proc(
                         }
                     }
                 }
+                if outcome.phase_changed {
+                    emit_lifecycle_update();
+                }
                 if outcome.repaint_needed {
                     let _ = InvalidateRect(hwnd, None, true);
                 }
@@ -2158,7 +2414,21 @@ unsafe extern "system" fn pip_wnd_proc(
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_MONITOR_ID);
             let _ = KillTimer(hwnd, TIMER_WGC_PUMP_ID);
-            if let Some(st) = STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take())) {
+            if let Some(mut st) =
+                STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take()))
+            {
+                if let Some(snap) = st.lifecycle.take_snapshot() {
+                    let _ = restore_from_hidden_mode(
+                        &snap,
+                        hwnd,
+                        st.taskbar.as_ref(),
+                        false,
+                        true,
+                    );
+                    if let Some(db) = st.recovery_db.as_ref() {
+                        let _ = db.remove_hidden_window_recovery(snap.hwnd);
+                    }
+                }
                 drop(st.wgc);
                 if let Some(t) = st.thumb_handle {
                     let _ = DwmUnregisterThumbnail(t);
@@ -3105,6 +3375,193 @@ mod tests {
                 let _ = pip.send(PipCommand::Close);
                 let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
                 drop(ext);
+            }
+        }
+
+        #[test]
+        fn win32_hidden_mode_hides_preserves_focus_and_restores_on_close() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+                let ext = ExternalTestWindow::spawn("KoDesk Hidden Mode Test");
+                assert!(wait_until(Duration::from_secs(3), || {
+                    IsWindow(ext.hwnd()).as_bool()
+                }));
+
+                let mut orig_rc = RECT::default();
+                GetWindowRect(ext.hwnd(), &mut orig_rc).expect("orig rect");
+                let fg_before = GetForegroundWindow();
+
+                let noop: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(|_, _| {});
+                let (pip, _, _, _, _, _) = spawn_dwm_pip_window_with_lifecycle(
+                    ext.hwnd_raw,
+                    "powershell.exe".to_string(),
+                    "KoDesk Hidden Mode Test".to_string(),
+                    "dwm".to_string(),
+                    360,
+                    1.0,
+                    false,
+                    0,
+                    Some(db.clone()),
+                    noop,
+                    None,
+                )
+                .expect("spawn pip");
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+
+                // Enable Fully Hidden Mode
+                pip.send(PipCommand::SetHiddenMode(true)).expect("hide cmd");
+                let vb = virtual_screen_bounds();
+                assert!(
+                    wait_until(Duration::from_secs(3), || {
+                        let mut r = RECT::default();
+                        GetWindowRect(ext.hwnd(), &mut r).is_ok()
+                            && is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                    }),
+                    "external window did not move off-screen in hidden mode"
+                );
+
+                // Recovery journal must contain the hidden window
+                assert_eq!(db.list_hidden_window_recoveries().unwrap().len(), 1);
+                // Foreground focus must remain unchanged (and never shift to hidden source)
+                let fg_after = GetForegroundWindow();
+                eprintln!(
+                    "HiddenMode fg_before={fg_before:?} fg_after={fg_after:?} ext={:?}",
+                    ext.hwnd()
+                );
+                assert_eq!(fg_after, fg_before);
+                if fg_before != ext.hwnd() {
+                    assert_ne!(fg_after, ext.hwnd());
+                }
+                // PiP must stay topmost
+                let ex_style = GetWindowLongW(pip_hwnd, GWL_EXSTYLE) as u32;
+                assert_ne!(ex_style & WS_EX_TOPMOST.0, 0);
+
+                // Focus Original restores source back on-screen and clears journal
+                pip.send(PipCommand::FocusSource).expect("focus cmd");
+                assert!(
+                    wait_until(Duration::from_secs(3), || {
+                        let mut r = RECT::default();
+                        GetWindowRect(ext.hwnd(), &mut r).is_ok()
+                            && !is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                    }),
+                    "FocusSource did not restore hidden window on-screen"
+                );
+                assert!(
+                    wait_until(Duration::from_secs(2), || {
+                        db.list_hidden_window_recoveries().unwrap().is_empty()
+                    }),
+                    "recovery record was not cleared after FocusSource"
+                );
+
+                // Hide again, then close PiP — window must restore automatically and journal clear
+                pip.send(PipCommand::SetHiddenMode(true)).expect("re-hide cmd");
+                assert!(wait_until(Duration::from_secs(3), || {
+                    let mut r = RECT::default();
+                    GetWindowRect(ext.hwnd(), &mut r).is_ok()
+                        && is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                }));
+                let _ = pip.send(PipCommand::Close);
+                assert!(wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool()));
+                assert!(
+                    wait_until(Duration::from_secs(3), || {
+                        let mut r = RECT::default();
+                        GetWindowRect(ext.hwnd(), &mut r).is_ok()
+                            && (r.left - orig_rc.left).abs() < 40
+                            && (r.top - orig_rc.top).abs() < 40
+                    }),
+                    "closing PiP did not restore hidden window back to original position"
+                );
+                assert!(db.list_hidden_window_recoveries().unwrap().is_empty());
+                drop(ext);
+            }
+        }
+
+        #[test]
+        fn win32_crash_recovery_restores_stranded_offscreen_window() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let db = Database::open_in_memory().expect("in-memory db");
+                let ext = ExternalTestWindow::spawn("KoDesk Recovery Test");
+                assert!(wait_until(Duration::from_secs(3), || {
+                    IsWindow(ext.hwnd()).as_bool()
+                }));
+
+                let mut orig_rc = RECT::default();
+                GetWindowRect(ext.hwnd(), &mut orig_rc).expect("orig rect");
+                let snap = apply_hidden_mode(ext.hwnd(), HWND::default(), None)
+                    .expect("apply_hidden_mode");
+                db.save_hidden_window_recovery(&snap.to_recovery_record())
+                    .expect("save recovery");
+
+                let vb = virtual_screen_bounds();
+                assert!(wait_until(Duration::from_secs(2), || {
+                    let mut r = RECT::default();
+                    GetWindowRect(ext.hwnd(), &mut r).is_ok()
+                        && is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                }));
+
+                let restored = crate::platform::windows::source_lifecycle::recover_stranded_hidden_windows(&db);
+                assert_eq!(restored, 1);
+                assert!(db.list_hidden_window_recoveries().unwrap().is_empty());
+                assert!(wait_until(Duration::from_secs(3), || {
+                    let mut r = RECT::default();
+                    GetWindowRect(ext.hwnd(), &mut r).is_ok()
+                        && (r.left - orig_rc.left).abs() < 40
+                        && (r.top - orig_rc.top).abs() < 40
+                }));
+                drop(ext);
+            }
+        }
+
+        #[test]
+        fn win32_hidden_source_closed_cleans_up_without_errors() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+                let ext = ExternalTestWindow::spawn("KoDesk Hidden Close Test");
+                assert!(wait_until(Duration::from_secs(3), || {
+                    IsWindow(ext.hwnd()).as_bool()
+                }));
+                let closed = Arc::new(AtomicBool::new(false));
+                let closed_cb = closed.clone();
+                let on_event: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |k, v| {
+                    if k == "closed" && v {
+                        closed_cb.store(true, Ordering::Release);
+                    }
+                });
+                let (pip, _, _, _, _, _) = spawn_dwm_pip_window_with_lifecycle(
+                    ext.hwnd_raw,
+                    "powershell.exe".to_string(),
+                    "KoDesk Hidden Close Test".to_string(),
+                    "dwm".to_string(),
+                    320,
+                    1.0,
+                    false,
+                    0,
+                    Some(db.clone()),
+                    on_event,
+                    None,
+                )
+                .expect("spawn pip");
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+                let _ = pip.send(PipCommand::SetHiddenMode(true));
+                let vb = virtual_screen_bounds();
+                assert!(wait_until(Duration::from_secs(3), || {
+                    let mut r = RECT::default();
+                    GetWindowRect(ext.hwnd(), &mut r).is_ok()
+                        && is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                }));
+
+                // Kill source while hidden
+                drop(ext);
+                assert!(wait_until(Duration::from_secs(3), || {
+                    closed.load(Ordering::Acquire)
+                }));
+                assert!(wait_until(Duration::from_secs(2), || {
+                    !IsWindow(pip_hwnd).as_bool()
+                }));
+                assert!(db.list_hidden_window_recoveries().unwrap().is_empty());
             }
         }
     }
