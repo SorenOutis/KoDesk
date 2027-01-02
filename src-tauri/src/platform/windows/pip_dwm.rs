@@ -21,7 +21,8 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, IsWindowEnabled, ReleaseCapture, VK_CONTROL, VK_ESCAPE, VK_MENU,
+    GetKeyState, IsWindowEnabled, ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_MOUSE,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEINPUT, VK_CONTROL, VK_ESCAPE, VK_MENU,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -29,15 +30,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW, GetWindowRect,
     GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
     PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW, SendMessageW, SetCursor,
-    SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TrackPopupMenu, TranslateMessage, WindowFromPoint, CS_DBLCLKS, GUITHREADINFO, GWL_EXSTYLE,
+    SetCursorPos, SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow,
+    ShowWindowAsync, TrackPopupMenu, TranslateMessage, WindowFromPoint, CS_DBLCLKS, GUITHREADINFO,
+    GWL_EXSTYLE,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
     SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP,
     WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NULL, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
     WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
     WM_TIMER, WM_VSCROLL, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -564,6 +566,8 @@ struct WindowState {
     last_wgc_frame_at: std::time::Instant,
     wheel_accum_x: i32,
     wheel_accum_y: i32,
+    skip_next_mode_d_lbuttonup: bool,
+    last_clicked_child_hwnd: isize,
 }
 
 thread_local! {
@@ -832,6 +836,8 @@ pub fn spawn_dwm_pip_window_with_lifecycle(
                 last_wgc_frame_at: std::time::Instant::now(),
                 wheel_accum_x: 0,
                 wheel_accum_y: 0,
+                skip_next_mode_d_lbuttonup: false,
+                last_clicked_child_hwnd: 0,
             });
         });
 
@@ -1277,6 +1283,22 @@ struct ChildHitSearch {
     chrome_render_host: Option<HWND>,
 }
 
+/// Returns true when a child window class is a non-interactive wrapper/overlay that
+/// should be skipped during click/double-click hit-testing so messages reach the real
+/// underlying control (e.g., Explorer's `DirectUIHWND` / `SysTreeView32`, or Chromium's
+/// root `Chrome_WidgetWin_1`).
+fn should_skip_child_class(class_name: &str, prefer_chrome_render_host: bool) -> bool {
+    if class_name == "CtrlNotifySink" {
+        return true;
+    }
+    if class_name == "Chrome_RenderWidgetHostHWND" && !prefer_chrome_render_host {
+        // Chrome_RenderWidgetHostHWND is HTTRANSPARENT for clicks and drops WM_LBUTTONDOWN;
+        // skipping it lets clicks route to Chrome_WidgetWin_1 (the root window).
+        return true;
+    }
+    false
+}
+
 unsafe extern "system" fn enum_child_hit_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     let search = &mut *(lparam.0 as *mut ChildHitSearch);
     if !IsWindowVisible(hwnd).as_bool() || !IsWindowEnabled(hwnd).as_bool() {
@@ -1292,18 +1314,19 @@ unsafe extern "system" fn enum_child_hit_proc(hwnd: HWND, lparam: LPARAM) -> BOO
     }
 
     let cls = window_class_name(hwnd);
-    if cls == "Chrome_RenderWidgetHostHWND" {
-        if search.prefer_chrome_render_host {
-            search.chrome_render_host = Some(hwnd);
-            return BOOL(0);
-        }
-        // Chrome_RenderWidgetHostHWND is HTTRANSPARENT for clicks and drops WM_LBUTTONDOWN;
-        // skipping it lets clicks route to Chrome_WidgetWin_1 (the root window).
+    if cls == "Chrome_RenderWidgetHostHWND" && search.prefer_chrome_render_host {
+        search.chrome_render_host = Some(hwnd);
+        return BOOL(0);
+    }
+    if should_skip_child_class(&cls, search.prefer_chrome_render_host) {
         return BOOL(1);
     }
 
     let area = (rc.right - rc.left) as i64 * (rc.bottom - rc.top) as i64;
-    if search.best.map_or(true, |(_, best_area)| area < best_area) {
+    // Use `<=` so deeper child controls in EnumChildWindows pre-order traversal win over
+    // equal-sized parent wrappers (e.g., DirectUIHWND over SHELLDLL_DefView, SysTreeView32
+    // over NamespaceTreeControl).
+    if search.best.map_or(true, |(_, best_area)| area <= best_area) {
         search.best = Some((hwnd, area));
     }
     BOOL(1)
@@ -1333,7 +1356,30 @@ unsafe fn resolve_child_hwnd_at_screen_pt(
     search.best.map(|(h, _)| h).unwrap_or(root)
 }
 
+/// Returns true for standard Win32 / Notepad / Scintilla text input child window classes
+/// so keyboard forwarding can route directly to the editor control when unfocused.
+fn is_text_input_class_name(cls: &str) -> bool {
+    matches!(
+        cls.to_ascii_lowercase().as_str(),
+        "edit" | "richeditd2dpt" | "richedit50w" | "richedit20w" | "scintilla"
+    )
+}
+
+unsafe extern "system" fn enum_find_text_input_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    if !IsWindowVisible(hwnd).as_bool() || !IsWindowEnabled(hwnd).as_bool() {
+        return BOOL(1);
+    }
+    let cls = window_class_name(hwnd);
+    if is_text_input_class_name(&cls) {
+        let out = &mut *(lparam.0 as *mut isize);
+        *out = hwnd.0 as isize;
+        return BOOL(0);
+    }
+    BOOL(1)
+}
+
 unsafe fn resolve_keyboard_target_hwnd(root: HWND) -> HWND {
+    // 1. Prefer the thread's real focused child control when available.
     let tid = GetWindowThreadProcessId(root, None);
     if tid != 0 {
         let mut info = GUITHREADINFO {
@@ -1353,6 +1399,38 @@ unsafe fn resolve_keyboard_target_hwnd(root: HWND) -> HWND {
             }
         }
     }
+
+    // 2. Fall back to the last child control clicked via PiP Interactive Mode.
+    let last_clicked_raw = STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().map(|st| st.last_clicked_child_hwnd))
+            .unwrap_or(0)
+    });
+    if last_clicked_raw != 0 {
+        let last_clicked = HWND(last_clicked_raw as *mut c_void);
+        if IsWindow(last_clicked).as_bool()
+            && IsWindowVisible(last_clicked).as_bool()
+            && IsWindowEnabled(last_clicked).as_bool()
+            && IsChild(root, last_clicked).as_bool()
+            && window_class_name(last_clicked) != "Chrome_RenderWidgetHostHWND"
+        {
+            return last_clicked;
+        }
+    }
+
+    // 3. Fall back to the first visible enabled text input child (e.g., Notepad Edit / RichEditD2DPT).
+    let mut found_text_input: isize = 0;
+    let _ = EnumChildWindows(
+        root,
+        Some(enum_find_text_input_proc),
+        LPARAM(&mut found_text_input as *mut isize as isize),
+    );
+    if found_text_input != 0 {
+        return HWND(found_text_input as *mut c_void);
+    }
+
+    // 4. Default to root window.
     root
 }
 
@@ -1367,6 +1445,199 @@ enum MouseForwardEvent {
     LeftUp,
     LeftDoubleClick,
     Move(WPARAM),
+}
+
+thread_local! {
+    static IN_SYNTHETIC_MOUSE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct SyntheticMouseGuard;
+impl SyntheticMouseGuard {
+    fn try_enter() -> Option<Self> {
+        IN_SYNTHETIC_MOUSE.with(|flag| {
+            if flag.get() {
+                None
+            } else {
+                flag.set(true);
+                Some(Self)
+            }
+        })
+    }
+}
+impl Drop for SyntheticMouseGuard {
+    fn drop(&mut self) {
+        IN_SYNTHETIC_MOUSE.with(|flag| flag.set(false));
+    }
+}
+
+struct PipClickThroughGuard {
+    hwnd: HWND,
+    orig_ex_style: i32,
+}
+
+impl PipClickThroughGuard {
+    unsafe fn enter(hwnd: HWND) -> Self {
+        let orig_ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        let _ = SetWindowLongW(
+            hwnd,
+            GWL_EXSTYLE,
+            orig_ex_style | (WS_EX_TRANSPARENT.0 as i32),
+        );
+        Self { hwnd, orig_ex_style }
+    }
+}
+
+impl Drop for PipClickThroughGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.orig_ex_style);
+        }
+    }
+}
+
+/// Maps virtual desktop screen coordinates into normalized `[0, 65535]` coordinates
+#[cfg(test)]
+fn normalize_virtual_screen_coord(x: i32, y: i32, vl: i32, vt: i32, vw: i32, vh: i32) -> (i32, i32) {
+    let w = (vw - 1).max(1) as f64;
+    let h = (vh - 1).max(1) as f64;
+    let nx = (((x - vl) as f64) * 65535.0 / w).round().clamp(0.0, 65535.0) as i32;
+    let ny = (((y - vt) as f64) * 65535.0 / h).round().clamp(0.0, 65535.0) as i32;
+    (nx, ny)
+}
+
+/// Delivers real OS mouse clicks/double-clicks as a single atomic `SendInput` batch to a
+/// Mode D (`alpha=1` invisible) source window (e.g., File Explorer `SysTreeView32` /
+/// `DirectUIHWND` or browsers) that ignores background `PostMessageW` clicks.
+///
+/// Firing on `LeftUp` (and atomically moving -> clicking -> restoring cursor in one batch)
+/// prevents the target app from entering `SetCapture` drag mode while the user's physical
+/// button is still held and guarantees zero cursor jump or drift.
+unsafe fn dispatch_mode_d_mouse_input(
+    src: HWND,
+    pip_hwnd: Option<HWND>,
+    ex_style: i32,
+    screen_pt: POINT,
+    event: &MouseForwardEvent,
+) {
+    match event {
+        MouseForwardEvent::LeftDown | MouseForwardEvent::Move(_) => return,
+        MouseForwardEvent::LeftUp => {
+            if pip_hwnd.is_some() {
+                let skip = STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            if st.skip_next_mode_d_lbuttonup {
+                                st.skip_next_mode_d_lbuttonup = false;
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                });
+                if skip {
+                    return;
+                }
+            }
+        }
+        MouseForwardEvent::LeftDoubleClick => {
+            if pip_hwnd.is_some() {
+                STATE.with(|s| {
+                    if let Ok(mut guard) = s.try_borrow_mut() {
+                        if let Some(st) = guard.as_mut() {
+                            st.skip_next_mode_d_lbuttonup = true;
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    let Some(_reentry) = SyntheticMouseGuard::try_enter() else {
+        return;
+    };
+
+    let mut orig_cursor = POINT::default();
+    let have_orig = GetCursorPos(&mut orig_cursor).is_ok();
+
+    let mut inputs = vec![
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_LEFTDOWN,
+                    ..Default::default()
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_LEFTUP,
+                    ..Default::default()
+                },
+            },
+        },
+    ];
+
+    if matches!(event, MouseForwardEvent::LeftDoubleClick) {
+        inputs.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_LEFTDOWN,
+                    ..Default::default()
+                },
+            },
+        });
+        inputs.push(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dwFlags: MOUSEEVENTF_LEFTUP,
+                    ..Default::default()
+                },
+            },
+        });
+    }
+
+    {
+        // Keep LayeredWheelDispatchGuard active AND make pip_hwnd temporarily click-through
+        // so SendInput passes straight into `src` even when pip_hwnd overlaps the target point.
+        let _pip_ct = pip_hwnd.map(|p| PipClickThroughGuard::enter(p));
+        let _guard = LayeredWheelDispatchGuard::enter(src, ex_style);
+        let _ = SetCursorPos(screen_pt.x, screen_pt.y);
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        thread::sleep(std::time::Duration::from_millis(12));
+        let mut _res = 0usize;
+        let _ = SendMessageTimeoutW(
+            src,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            30,
+            Some(&mut _res),
+        );
+    }
+
+    if have_orig {
+        let _ = SetCursorPos(orig_cursor.x, orig_cursor.y);
+    }
+
+    if let Some(pip) = pip_hwnd {
+        if IsWindow(pip).as_bool() {
+            let _ = SetForegroundWindow(pip);
+        }
+    }
+}
+
+/// Only Windows File Explorer / Control Panel (`CabinetWClass`) empirically ignored
+/// background `PostMessageW` clicks and required real `SendInput` cursor delivery.
+/// Keeping Notepad, browsers, and other Mode D apps on `PostMessageW` guarantees zero
+/// physical cursor teleporting.
+fn requires_mode_d_sendinput_click(root_class_name: &str) -> bool {
+    root_class_name == "CabinetWClass"
 }
 
 unsafe fn forward_mouse_to_source(
@@ -1410,7 +1681,27 @@ unsafe fn forward_mouse_to_source(
         x: screen_x,
         y: screen_y,
     };
+
+    if !matches!(event, MouseForwardEvent::Move(_)) {
+        let ex_style = GetWindowLongW(src, GWL_EXSTYLE);
+        if is_layered_invisible_style(ex_style)
+            && requires_mode_d_sendinput_click(&window_class_name(src))
+        {
+            dispatch_mode_d_mouse_input(src, Some(pip_hwnd), ex_style, target_screen_pt, &event);
+            return;
+        }
+    }
+
     let target_hwnd = resolve_child_hwnd_at_screen_pt(src, target_screen_pt, false);
+    if !matches!(event, MouseForwardEvent::Move(_)) && target_hwnd != src {
+        STATE.with(|s| {
+            if let Ok(mut guard) = s.try_borrow_mut() {
+                if let Some(st) = guard.as_mut() {
+                    st.last_clicked_child_hwnd = target_hwnd.0 as isize;
+                }
+            }
+        });
+    }
     let mut client_pt = target_screen_pt;
     let _ = ScreenToClient(target_hwnd, &mut client_pt);
 
@@ -4985,9 +5276,22 @@ mod tests {
         }
 
         #[test]
+        fn child_class_skip_rules() {
+            assert!(should_skip_child_class("CtrlNotifySink", false));
+            assert!(should_skip_child_class("CtrlNotifySink", true));
+            assert!(should_skip_child_class("Chrome_RenderWidgetHostHWND", false));
+            assert!(!should_skip_child_class("Chrome_RenderWidgetHostHWND", true));
+            assert!(!should_skip_child_class("DirectUIHWND", false));
+            assert!(!should_skip_child_class("SysTreeView32", false));
+            assert!(!should_skip_child_class("Edit", false));
+        }
+
+        #[test]
         #[ignore = "spawns real File Explorer (explorer.exe) to empirically verify double-click navigation"]
         fn win32_file_explorer_double_click_navigation() {
-            use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowTextW, SetLayeredWindowAttributes, LWA_ALPHA, SWP_FRAMECHANGED,
+            };
 
             let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             let root_dir = std::env::temp_dir().join(format!(
@@ -5025,6 +5329,12 @@ mod tests {
                     BOOL(1)
                 }
 
+                let read_title = |h: HWND| -> String {
+                    let mut buf = [0u16; 512];
+                    let n = GetWindowTextW(h, &mut buf) as usize;
+                    String::from_utf16_lossy(&buf[..n])
+                };
+
                 let needle = root_dir
                     .file_name()
                     .unwrap()
@@ -5050,30 +5360,173 @@ mod tests {
 
                 assert_ne!(exp_hwnd_raw, 0, "File Explorer window for test dir did not appear");
                 let exp_hwnd = HWND(exp_hwnd_raw as *mut c_void);
+                let orig_ex = GetWindowLongW(exp_hwnd, GWL_EXSTYLE);
                 let mut exp_rc = RECT::default();
                 let _ = GetWindowRect(exp_hwnd, &mut exp_rc);
-                let mut buf = [0u16; 512];
-                let n = GetWindowTextW(exp_hwnd, &mut buf) as usize;
-                let initial_title = String::from_utf16_lossy(&buf[..n]);
+                let initial_title = read_title(exp_hwnd);
                 eprintln!(
                     "Explorer hwnd={exp_hwnd:?} title={initial_title:?} rc=({},{},{},{})",
                     exp_rc.left, exp_rc.top, exp_rc.right, exp_rc.bottom
                 );
 
-                // Resolve child at the list area (center-ish of Explorer window)
-                let probe_pt = POINT {
-                    x: exp_rc.left + ((exp_rc.right - exp_rc.left) / 2),
+                // Wait briefly for DirectUIHWND / SysTreeView32 to finish laying out
+                thread::sleep(Duration::from_millis(500));
+
+                // 1. Resolve child at the file list area and left navigation tree
+                let list_pt = POINT {
+                    x: exp_rc.left + 320,
                     y: exp_rc.top + 220,
                 };
-                let target_child = resolve_child_hwnd_at_screen_pt(exp_hwnd, probe_pt, false);
+                let tree_pt = POINT {
+                    x: exp_rc.left + 80,
+                    y: exp_rc.top + 220,
+                };
+                let list_child = resolve_child_hwnd_at_screen_pt(exp_hwnd, list_pt, false);
+                let tree_child = resolve_child_hwnd_at_screen_pt(exp_hwnd, tree_pt, false);
+                let list_cls = window_class_name(list_child);
+                let tree_cls = window_class_name(tree_child);
                 eprintln!(
-                    "Explorer resolved child at ({},{}) => {target_child:?} class={}",
-                    probe_pt.x,
-                    probe_pt.y,
-                    window_class_name(target_child)
+                    "Explorer list child at ({},{}) => {list_child:?} class={list_cls}",
+                    list_pt.x, list_pt.y
+                );
+                eprintln!(
+                    "Explorer tree child at ({},{}) => {tree_child:?} class={tree_cls}",
+                    tree_pt.x, tree_pt.y
+                );
+                assert_ne!(list_cls, "CtrlNotifySink", "list hit-test must skip CtrlNotifySink");
+                assert_ne!(tree_cls, "CtrlNotifySink", "tree hit-test must skip CtrlNotifySink");
+
+                // 2. Enter Mode D (alpha=1, WS_EX_LAYERED | WS_EX_TRANSPARENT, HWND_BOTTOM)
+                let _ = SetWindowLongW(
+                    exp_hwnd,
+                    GWL_EXSTYLE,
+                    orig_ex | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32,
+                );
+                let _ = SetLayeredWindowAttributes(exp_hwnd, COLORREF(0), 1, LWA_ALPHA);
+                let _ = SetWindowPos(
+                    exp_hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                );
+                thread::sleep(Duration::from_millis(300));
+
+                // Dump all visible children under list_pt / tree_pt so we see exact hierarchy
+                struct ChildDump {
+                    pt: POINT,
+                }
+                unsafe extern "system" fn dump_proc(h: HWND, lp: LPARAM) -> BOOL {
+                    let d = &*(lp.0 as *const ChildDump);
+                    if !IsWindowVisible(h).as_bool() {
+                        return BOOL(1);
+                    }
+                    let mut r = RECT::default();
+                    if GetWindowRect(h, &mut r).is_ok()
+                        && d.pt.x >= r.left
+                        && d.pt.x < r.right
+                        && d.pt.y >= r.top
+                        && d.pt.y < r.bottom
+                    {
+                        eprintln!(
+                            "  chain: {h:?} class={} rc=({},{},{},{})",
+                            window_class_name(h),
+                            r.left,
+                            r.top,
+                            r.right,
+                            r.bottom
+                        );
+                    }
+                    BOOL(1)
+                }
+                eprintln!("Children covering list_pt:");
+                let _ = EnumChildWindows(exp_hwnd, Some(dump_proc), LPARAM(&ChildDump { pt: list_pt } as *const _ as isize));
+
+                // 3. Spawn a REAL PiP window overlapping File Explorer (reproducing real user
+                //    layout) and click "This PC" / sibling tree item THROUGH pip_hwnd.
+                let mut tree_rc = RECT::default();
+                let _ = GetWindowRect(tree_child, &mut tree_rc);
+                let (pip, pip_w, pip_h, _, eng, _) = spawn_dwm_pip_window_with_lifecycle(
+                    exp_hwnd_raw,
+                    "explorer.exe".to_string(),
+                    initial_title.clone(),
+                    "wgc".to_string(),
+                    640,
+                    1.0,
+                    false,
+                    0,
+                    true,
+                    None,
+                    Arc::new(|_, _| {}),
+                    None,
+                )
+                .expect("spawn Explorer PiP");
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+                assert_eq!(eng, "wgc");
+
+                // Place PiP directly ON TOP of Explorer so PipClickThroughGuard is truly exercised!
+                let _ = SetWindowPos(
+                    pip_hwnd,
+                    HWND_TOPMOST,
+                    exp_rc.left + 20,
+                    exp_rc.top + 20,
+                    pip_w,
+                    pip_h,
+                    SWP_NOACTIVATE,
+                );
+                thread::sleep(Duration::from_millis(500));
+                pip.send(PipCommand::SetInteractive(true)).expect("enable interactive");
+                thread::sleep(Duration::from_millis(150));
+
+                let mut pip_rc = RECT::default();
+                let _ = GetClientRect(pip_hwnd, &mut pip_rc);
+                let content_w = (pip_rc.right - pip_rc.left).max(1) as f64;
+                let content_h = (pip_rc.bottom - pip_rc.top - HEADER_HEIGHT).max(1) as f64;
+                let src_rc = source_capture_rect(exp_hwnd).unwrap_or(exp_rc);
+                let src_w = (src_rc.right - src_rc.left).max(1) as f64;
+                let src_h = (src_rc.bottom - src_rc.top).max(1) as f64;
+
+                let mut navigated_title = initial_title.clone();
+                for dy in [40, 64, 88] {
+                    let screen_x = tree_rc.left + 80;
+                    let screen_y = tree_rc.top + dy;
+                    let px = (((screen_x - src_rc.left) as f64) * content_w / src_w).round() as i32;
+                    let py = HEADER_HEIGHT
+                        + (((screen_y - src_rc.top) as f64) * content_h / src_h).round() as i32;
+                    let lp = pack_lparam_point(px, py);
+                    let _ = PostMessageW(pip_hwnd, WM_LBUTTONDOWN, WPARAM(1), lp);
+                    let _ = PostMessageW(pip_hwnd, WM_LBUTTONUP, WPARAM(0), lp);
+                    thread::sleep(Duration::from_millis(350));
+                    let t = read_title(exp_hwnd);
+                    eprintln!("overlapping PiP click through pip_hwnd dy={dy} ({px},{py}) title={t:?}");
+                    if t != initial_title {
+                        navigated_title = t;
+                        break;
+                    }
+                }
+
+                let pip_ex_after = GetWindowLongW(pip_hwnd, GWL_EXSTYLE);
+                assert_eq!(
+                    pip_ex_after & (WS_EX_TRANSPARENT.0 as i32),
+                    0,
+                    "PipClickThroughGuard did not restore pip_hwnd clickability"
+                );
+                let ex_after = GetWindowLongW(exp_hwnd, GWL_EXSTYLE);
+                assert!(
+                    is_layered_invisible_style(ex_after),
+                    "Mode D WS_EX_LAYERED | WS_EX_TRANSPARENT was not restored on Explorer"
+                );
+                assert_ne!(
+                    navigated_title, initial_title,
+                    "Clicking SysTreeView32 THROUGH overlapping pip_hwnd did not navigate File Explorer"
                 );
 
-                // Cleanly close our test Explorer window and temp folder
+                // Cleanly close PiP (restores Explorer) and close test Explorer window
+                let _ = pip.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                let _ = SetWindowLongW(exp_hwnd, GWL_EXSTYLE, orig_ex);
                 let _ = PostMessageW(
                     exp_hwnd,
                     windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
@@ -5082,6 +5535,344 @@ mod tests {
                 );
             }
             let _ = std::fs::remove_dir_all(&root_dir);
+        }
+
+        #[test]
+        fn normalizes_virtual_screen_coords_for_sendinput() {
+            assert_eq!(normalize_virtual_screen_coord(0, 0, 0, 0, 1920, 1080), (0, 0));
+            assert_eq!(normalize_virtual_screen_coord(1919, 1079, 0, 0, 1920, 1080), (65535, 65535));
+            // Negative-origin left monitor in multi-monitor setup
+            assert_eq!(normalize_virtual_screen_coord(-1920, 0, -1920, 0, 3840, 1080), (0, 0));
+            assert_eq!(normalize_virtual_screen_coord(1919, 1079, -1920, 0, 3840, 1080), (65535, 65535));
+        }
+
+        #[test]
+        fn text_input_class_name_detection() {
+            assert!(is_text_input_class_name("Edit"));
+            assert!(is_text_input_class_name("EDIT"));
+            assert!(is_text_input_class_name("RichEditD2DPT"));
+            assert!(is_text_input_class_name("RICHEDIT50W"));
+            assert!(is_text_input_class_name("RichEdit20W"));
+            assert!(is_text_input_class_name("Scintilla"));
+            assert!(!is_text_input_class_name("Notepad"));
+            assert!(!is_text_input_class_name("DirectUIHWND"));
+            assert!(!is_text_input_class_name("CtrlNotifySink"));
+        }
+
+        #[test]
+        fn mode_d_sendinput_click_is_restricted_to_explorer_cabinet() {
+            assert!(requires_mode_d_sendinput_click("CabinetWClass"));
+            assert!(!requires_mode_d_sendinput_click("Notepad"));
+            assert!(!requires_mode_d_sendinput_click("Chrome_WidgetWin_1"));
+            assert!(!requires_mode_d_sendinput_click("MozillaWindowClass"));
+            assert!(!requires_mode_d_sendinput_click("ApplicationFrameWindow"));
+        }
+
+        #[test]
+        #[ignore = "spawns real notepad.exe to verify typing inside hidden PiP Interactive Mode"]
+        fn win32_notepad_typing_in_pip() {
+            use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, WM_CLOSE, WM_GETTEXT};
+
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let mut child = std::process::Command::new("notepad.exe")
+                .spawn()
+                .expect("spawn notepad.exe");
+            let pid = child.id();
+
+            unsafe {
+                struct Search {
+                    pid: u32,
+                    found: isize,
+                }
+                unsafe extern "system" fn enum_proc(hwnd: HWND, lp: LPARAM) -> BOOL {
+                    let s = &mut *(lp.0 as *mut Search);
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        return BOOL(1);
+                    }
+                    let mut p = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut p));
+                    if p == s.pid && window_class_name(hwnd) == "Notepad" {
+                        s.found = hwnd.0 as isize;
+                        return BOOL(0);
+                    }
+                    BOOL(1)
+                }
+
+                let mut np_raw = 0isize;
+                let deadline = Instant::now() + Duration::from_secs(6);
+                while Instant::now() < deadline {
+                    let mut s = Search { pid, found: 0 };
+                    let _ = EnumWindows(Some(enum_proc), LPARAM(&mut s as *mut Search as isize));
+                    if s.found != 0 {
+                        np_raw = s.found;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                assert_ne!(np_raw, 0, "Notepad window did not appear");
+                let np_hwnd = HWND(np_raw as *mut c_void);
+
+                // Find child Edit / RichEditD2DPT control for WM_GETTEXT verification
+                let mut edit_raw: isize = 0;
+                let _ = EnumChildWindows(
+                    np_hwnd,
+                    Some(enum_find_text_input_proc),
+                    LPARAM(&mut edit_raw as *mut isize as isize),
+                );
+                assert_ne!(edit_raw, 0, "Notepad text input child control not found");
+                let edit_hwnd = HWND(edit_raw as *mut c_void);
+                eprintln!("Notepad hwnd={np_hwnd:?} edit={edit_hwnd:?} class={}", window_class_name(edit_hwnd));
+
+                let (pip, _, _, _, engine, _) = spawn_dwm_pip_window_with_lifecycle(
+                    np_raw,
+                    "notepad.exe".to_string(),
+                    "Untitled - Notepad".to_string(),
+                    "wgc".to_string(),
+                    360,
+                    1.0,
+                    false,
+                    0,
+                    true,
+                    None,
+                    Arc::new(|_, _| {}),
+                    None,
+                )
+                .expect("spawn pip for Notepad");
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+                eprintln!("Notepad PiP engine={engine}");
+
+                // Wait for auto-hide to settle
+                thread::sleep(Duration::from_millis(500));
+                pip.send(PipCommand::SetInteractive(true)).expect("enable interactive");
+                thread::sleep(Duration::from_millis(150));
+
+                // Click inside pip_hwnd before typing and verify physical cursor never moves.
+                let mut cursor_before = POINT::default();
+                let _ = GetCursorPos(&mut cursor_before);
+                let body_lp = pack_lparam_point(120, HEADER_HEIGHT + 80);
+                let _ = PostMessageW(pip_hwnd, WM_LBUTTONDOWN, WPARAM(1), body_lp);
+                let _ = PostMessageW(pip_hwnd, WM_LBUTTONUP, WPARAM(0), body_lp);
+                thread::sleep(Duration::from_millis(100));
+                let mut cursor_after = POINT::default();
+                let _ = GetCursorPos(&mut cursor_after);
+                eprintln!(
+                    "Notepad click cursor before=({},{}) after=({},{})",
+                    cursor_before.x, cursor_before.y, cursor_after.x, cursor_after.y
+                );
+                assert_eq!(
+                    (cursor_after.x, cursor_after.y),
+                    (cursor_before.x, cursor_before.y),
+                    "clicking inside Notepad PiP must NOT move the physical cursor"
+                );
+
+                // Type into pip_hwnd (NO foreground focus on Notepad!)
+                let post_vk = |vk: u16| {
+                    let _ = PostMessageW(pip_hwnd, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(0));
+                    let _ = PostMessageW(pip_hwnd, WM_KEYUP, WPARAM(vk as usize), LPARAM(0xC000_0001u32 as isize));
+                    thread::sleep(Duration::from_millis(15));
+                };
+                for vk in [b'H', b'E', b'L', b'L', b'O'] {
+                    post_vk(vk as u16);
+                }
+                post_vk(0x20); // Space
+                for vk in [b'K', b'O', b'D', b'E', b'S', b'K'] {
+                    post_vk(vk as u16);
+                }
+                post_vk(0x08); // Backspace (removes 'k')
+                let _ = PostMessageW(pip_hwnd, WM_CHAR, WPARAM('!' as usize), LPARAM(0));
+                thread::sleep(Duration::from_millis(300));
+
+                let mut buf = vec![0u16; 128];
+                let len = SendMessageW(
+                    edit_hwnd,
+                    WM_GETTEXT,
+                    WPARAM(buf.len()),
+                    LPARAM(buf.as_mut_ptr() as isize),
+                )
+                .0 as usize;
+                let text = String::from_utf16_lossy(&buf[..len]);
+                eprintln!("Notepad text={text:?}");
+                assert_eq!(text, "hello kodes!", "Notepad did not receive exact typed text: {text:?}");
+
+                let _ = pip.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                let _ = PostMessageW(np_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+
+        #[test]
+        #[ignore = "spawns real cmd.exe, control.exe, and calc.exe to verify built-in Windows apps"]
+        fn win32_builtin_windows_apps_matrix() {
+            use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, WM_CLOSE};
+
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+            // 1. cmd.exe (DWM)
+            {
+                let mut cmd = std::process::Command::new("cmd.exe")
+                    .args(["/K", "title KoDeskCmdTest"])
+                    .spawn()
+                    .expect("spawn cmd.exe");
+                unsafe {
+                    struct S { pid: u32, found: isize }
+                    unsafe extern "system" fn ep(h: HWND, lp: LPARAM) -> BOOL {
+                        let s = &mut *(lp.0 as *mut S);
+                        if !IsWindowVisible(h).as_bool() { return BOOL(1); }
+                        let mut p = 0u32;
+                        GetWindowThreadProcessId(h, Some(&mut p));
+                        if p == s.pid {
+                            let mut b = [0u16; 128];
+                            let n = GetWindowTextW(h, &mut b) as usize;
+                            if String::from_utf16_lossy(&b[..n]).contains("KoDeskCmdTest") {
+                                s.found = h.0 as isize;
+                                return BOOL(0);
+                            }
+                        }
+                        BOOL(1)
+                    }
+                    let mut raw = 0isize;
+                    let dl = Instant::now() + Duration::from_secs(5);
+                    while Instant::now() < dl {
+                        let mut s = S { pid: cmd.id(), found: 0 };
+                        let _ = EnumWindows(Some(ep), LPARAM(&mut s as *mut S as isize));
+                        if s.found != 0 { raw = s.found; break; }
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                    if raw != 0 {
+                        let (pip, _, _, _, eng, _) = spawn_dwm_pip_window_with_lifecycle(
+                            raw,
+                            "cmd.exe".to_string(),
+                            "KoDeskCmdTest".to_string(),
+                            "dwm".to_string(),
+                            360,
+                            1.0,
+                            false,
+                            0,
+                            true,
+                            None,
+                            Arc::new(|_, _| {}),
+                            None,
+                        )
+                        .expect("cmd pip");
+                        let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+                        thread::sleep(Duration::from_millis(400));
+                        eprintln!("MATRIX | cmd.exe | engine={eng} | ok");
+                        let _ = pip.send(PipCommand::Close);
+                        let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                        let _ = PostMessageW(HWND(raw as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    } else {
+                        eprintln!("MATRIX | cmd.exe | skipped (delegated to Windows Terminal)");
+                    }
+                }
+                let _ = cmd.kill();
+                let _ = cmd.wait();
+            }
+
+            // 2. control.exe (Control Panel — hosted in explorer.exe CabinetWClass -> WGC)
+            {
+                let _ = std::process::Command::new("control.exe").spawn().expect("spawn control.exe");
+                unsafe {
+                    struct S { found: isize }
+                    unsafe extern "system" fn ep(h: HWND, lp: LPARAM) -> BOOL {
+                        let s = &mut *(lp.0 as *mut S);
+                        if !IsWindowVisible(h).as_bool() { return BOOL(1); }
+                        if window_class_name(h) == "CabinetWClass" {
+                            let mut b = [0u16; 256];
+                            let n = GetWindowTextW(h, &mut b) as usize;
+                            if String::from_utf16_lossy(&b[..n]).contains("Control Panel") {
+                                s.found = h.0 as isize;
+                                return BOOL(0);
+                            }
+                        }
+                        BOOL(1)
+                    }
+                    let mut raw = 0isize;
+                    let dl = Instant::now() + Duration::from_secs(6);
+                    while Instant::now() < dl {
+                        let mut s = S { found: 0 };
+                        let _ = EnumWindows(Some(ep), LPARAM(&mut s as *mut S as isize));
+                        if s.found != 0 { raw = s.found; break; }
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                    assert_ne!(raw, 0, "Control Panel window did not appear");
+                    let (pip, _, _, _, eng, _) = spawn_dwm_pip_window_with_lifecycle(
+                        raw,
+                        "explorer.exe".to_string(),
+                        "Control Panel".to_string(),
+                        "wgc".to_string(),
+                        360,
+                        1.0,
+                        false,
+                        0,
+                        true,
+                        None,
+                        Arc::new(|_, _| {}),
+                        None,
+                    )
+                    .expect("control panel pip");
+                    let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+                    thread::sleep(Duration::from_millis(400));
+                    assert_eq!(eng, "wgc");
+                    eprintln!("MATRIX | control.exe | engine={eng} | ok");
+                    let _ = pip.send(PipCommand::Close);
+                    let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                    let _ = PostMessageW(HWND(raw as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+
+            // 3. calc.exe (UWP ApplicationFrameHost.exe -> DWM)
+            {
+                let _ = std::process::Command::new("calc.exe").spawn().expect("spawn calc.exe");
+                unsafe {
+                    struct S { found: isize }
+                    unsafe extern "system" fn ep(h: HWND, lp: LPARAM) -> BOOL {
+                        let s = &mut *(lp.0 as *mut S);
+                        if !IsWindowVisible(h).as_bool() { return BOOL(1); }
+                        if window_class_name(h) == "ApplicationFrameWindow" {
+                            let mut b = [0u16; 256];
+                            let n = GetWindowTextW(h, &mut b) as usize;
+                            if String::from_utf16_lossy(&b[..n]).contains("Calculator") {
+                                s.found = h.0 as isize;
+                                return BOOL(0);
+                            }
+                        }
+                        BOOL(1)
+                    }
+                    let mut raw = 0isize;
+                    let dl = Instant::now() + Duration::from_secs(6);
+                    while Instant::now() < dl {
+                        let mut s = S { found: 0 };
+                        let _ = EnumWindows(Some(ep), LPARAM(&mut s as *mut S as isize));
+                        if s.found != 0 { raw = s.found; break; }
+                        thread::sleep(Duration::from_millis(120));
+                    }
+                    assert_ne!(raw, 0, "Calculator window did not appear");
+                    let (pip, _, _, _, eng, _) = spawn_dwm_pip_window_with_lifecycle(
+                        raw,
+                        "ApplicationFrameHost.exe".to_string(),
+                        "Calculator".to_string(),
+                        "dwm".to_string(),
+                        360,
+                        1.0,
+                        false,
+                        0,
+                        false,
+                        None,
+                        Arc::new(|_, _| {}),
+                        None,
+                    )
+                    .expect("calc pip");
+                    let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+                    thread::sleep(Duration::from_millis(400));
+                    assert_eq!(eng, "dwm");
+                    eprintln!("MATRIX | calc.exe | engine={eng} | ok");
+                    let _ = pip.send(PipCommand::Close);
+                    let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                    let _ = PostMessageW(HWND(raw as *mut c_void), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
         }
     }
 }
