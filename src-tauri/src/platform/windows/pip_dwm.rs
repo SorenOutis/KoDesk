@@ -26,13 +26,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetGUIThreadInfo, GetMessageW, GetWindowRect, GetWindowThreadProcessId, IsChild, IsIconic,
     IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage, RegisterClassW,
     SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow, ShowWindowAsync,
-    TrackPopupMenu, TranslateMessage, CS_DBLCLKS, GUITHREADINFO, HTBOTTOMRIGHT, HTCAPTION,
-    HTCLIENT, HWND_BOTTOM, HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, WNDCLASSW, WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WM_TIMER,
-    WS_CLIPCHILDREN, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    TrackPopupMenu, TranslateMessage, WindowFromPoint, CS_DBLCLKS, GUITHREADINFO, HTBOTTOM,
+    HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
+    HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
+    WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
+    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
+    WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_TIMER, WM_VSCROLL, WS_CLIPCHILDREN,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use crate::platform::windows::filter::{clamp_to_work_area, fit_aspect_ratio};
@@ -45,6 +48,11 @@ const WM_PIP_CMD: u32 = WM_APP + 42;
 const WM_PIP_FRAME: u32 = WM_APP + 43;
 const TIMER_MONITOR_ID: usize = 1;
 const TIMER_WGC_PUMP_ID: usize = 2;
+
+const WHEEL_STEP: i32 = 120;
+const MK_SHIFT_FLAG: usize = 0x0004;
+const SB_LINE_PREV: usize = 0; // SB_LINEUP / SB_LINELEFT
+const SB_LINE_NEXT: usize = 1; // SB_LINEDOWN / SB_LINERIGHT
 
 const MENU_INTERACTIVE: u32 = 1000;
 const MENU_FOCUS: u32 = 1001;
@@ -158,6 +166,116 @@ pub fn requires_foreground_click_assist(process_name: &str) -> bool {
     false
 }
 
+/// Returns true for Chromium / Electron top-level or render-widget window classes.
+pub fn is_chromium_class_name(class_name: &str) -> bool {
+    class_name.starts_with("Chrome_WidgetWin_") || class_name == "Chrome_RenderWidgetHostHWND"
+}
+
+/// Accumulate wheel delta (including precision touchpad sub-120 deltas) into discrete scroll steps.
+pub fn accumulate_wheel_steps(accum: &mut i32, delta: i32) -> i32 {
+    if delta == 0 {
+        return 0;
+    }
+    if (*accum > 0 && delta < 0) || (*accum < 0 && delta > 0) {
+        *accum = 0;
+    }
+    *accum += delta;
+    let steps = (*accum / WHEEL_STEP).clamp(-6, 6);
+    *accum -= steps * WHEEL_STEP;
+    steps
+}
+
+/// Pack signed 2D coordinates into a Win32 LPARAM.
+pub fn pack_lparam_point(x: i32, y: i32) -> LPARAM {
+    LPARAM((((y as u16 as u32) << 16) | (x as u16 as u32)) as usize as isize)
+}
+
+/// Pure hit test for all 8 PiP window resize edges and corners.
+/// Top-right corner stays compact (8×8px) so the 28×28 header Close button remains easy to click.
+pub fn hit_test_resize_border(
+    x: i32,
+    y: i32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+) -> u32 {
+    const EDGE: i32 = 6;
+    const CORNER_BOTTOM: i32 = 12;
+    const CORNER_TL_X: i32 = 10;
+    const CORNER_TR_X: i32 = 8;
+    const CORNER_TOP_Y: i32 = 8;
+
+    let near_left = x < left + EDGE;
+    let near_right = x >= right - EDGE;
+    let near_top = y < top + EDGE;
+    let near_bottom = y >= bottom - EDGE;
+
+    if x < left + CORNER_TL_X && y < top + CORNER_TOP_Y {
+        HTTOPLEFT
+    } else if x >= right - CORNER_TR_X && y < top + CORNER_TOP_Y {
+        HTTOPRIGHT
+    } else if x < left + CORNER_BOTTOM && y >= bottom - CORNER_BOTTOM {
+        HTBOTTOMLEFT
+    } else if x >= right - CORNER_BOTTOM && y >= bottom - CORNER_BOTTOM {
+        HTBOTTOMRIGHT
+    } else if near_left {
+        HTLEFT
+    } else if near_right {
+        HTRIGHT
+    } else if near_top {
+        HTTOP
+    } else if near_bottom {
+        HTBOTTOM
+    } else {
+        HTCLIENT
+    }
+}
+
+/// Constrain a WM_SIZING rectangle to the source aspect ratio while anchoring the opposite edge.
+pub fn constrain_sizing_rect(
+    edge: u32,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    aspect_ratio: f64,
+) -> (i32, i32, i32, i32) {
+    let ar = if aspect_ratio.is_finite() && aspect_ratio > 0.05 {
+        aspect_ratio
+    } else {
+        0.5625
+    };
+    let calc_h = |w: i32| ((w as f64) * ar).round().max(110.0) as i32 + HEADER_HEIGHT;
+
+    if edge == WMSZ_TOP || edge == WMSZ_BOTTOM {
+        let content_h = (bottom - top - HEADER_HEIGHT).max(110);
+        let w = ((content_h as f64) / ar).round().clamp(240.0, 1280.0) as i32;
+        let h = calc_h(w);
+        if edge == WMSZ_TOP {
+            (left, bottom - h, left + w, bottom)
+        } else {
+            (left, top, left + w, top + h)
+        }
+    } else {
+        let w = (right - left).clamp(240, 1280);
+        let h = calc_h(w);
+        let new_left = if matches!(edge, WMSZ_LEFT | WMSZ_TOPLEFT | WMSZ_BOTTOMLEFT) {
+            right - w
+        } else {
+            left
+        };
+        let new_right = new_left + w;
+        let new_top = if matches!(edge, WMSZ_TOPLEFT | WMSZ_TOPRIGHT) {
+            bottom - h
+        } else {
+            top
+        };
+        let new_bottom = new_top + h;
+        (new_left, new_top, new_right, new_bottom)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum PipCommand {
     SetWidth(i32),
@@ -208,6 +326,8 @@ struct WindowState {
     last_minimized: bool,
     has_first_frame: bool,
     pending_bury_after_restore: bool,
+    wheel_accum_x: i32,
+    wheel_accum_y: i32,
 }
 
 thread_local! {
@@ -371,6 +491,8 @@ pub fn spawn_dwm_pip_window(
                 last_minimized: is_min,
                 has_first_frame,
                 pending_bury_after_restore: is_min,
+                wheel_accum_x: 0,
+                wheel_accum_y: 0,
             });
         });
 
@@ -485,6 +607,10 @@ unsafe fn toggle_interactive(hwnd: HWND) {
         if let Ok(mut guard) = s.try_borrow_mut() {
             if let Some(st) = guard.as_mut() {
                 st.interactive = !st.interactive;
+                if !st.interactive {
+                    st.wheel_accum_x = 0;
+                    st.wheel_accum_y = 0;
+                }
                 return Some((st.on_event.clone(), st.interactive));
             }
         }
@@ -505,6 +631,10 @@ unsafe fn set_interactive(hwnd: HWND, enabled: bool) {
             if let Some(st) = guard.as_mut() {
                 if st.interactive != enabled {
                     st.interactive = enabled;
+                    if !enabled {
+                        st.wheel_accum_x = 0;
+                        st.wheel_accum_y = 0;
+                    }
                     return Some((st.on_event.clone(), enabled));
                 }
             }
@@ -684,7 +814,15 @@ unsafe fn forward_click_to_source(pip_hwnd: HWND, pip_x: i32, pip_y: i32, is_dow
     }
 }
 
-unsafe fn forward_wheel_to_source(pip_hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+unsafe fn is_point_occluded_for_window(root: HWND, screen_pt: POINT) -> bool {
+    let hit = WindowFromPoint(screen_pt);
+    if hit.is_invalid() {
+        return true;
+    }
+    !(hit == root || IsChild(root, hit).as_bool())
+}
+
+unsafe fn forward_wheel_to_source(pip_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     let Some(src) = STATE.with(|s| {
         s.try_borrow()
             .ok()
@@ -729,8 +867,56 @@ unsafe fn forward_wheel_to_source(pip_hwnd: HWND, wparam: WPARAM, lparam: LPARAM
         y: target_y,
     };
     let target_hwnd = resolve_child_hwnd_at_screen_pt(src, target_screen_pt, true);
-    let lp = LPARAM(((target_screen_pt.y & 0xffff) << 16 | (target_screen_pt.x & 0xffff)) as isize);
-    let _ = PostMessageW(target_hwnd, WM_MOUSEWHEEL, wparam, lp);
+    let is_chromium = is_chromium_class_name(&window_class_name(src))
+        || is_chromium_class_name(&window_class_name(target_hwnd));
+    let occluded = is_point_occluded_for_window(src, target_screen_pt);
+
+    if is_chromium && occluded {
+        let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
+        let is_horizontal = msg == WM_MOUSEHWHEEL || (wparam.0 & MK_SHIFT_FLAG) != 0;
+        let steps = STATE.with(|s| {
+            if let Ok(mut guard) = s.try_borrow_mut() {
+                if let Some(st) = guard.as_mut() {
+                    return if is_horizontal {
+                        accumulate_wheel_steps(&mut st.wheel_accum_x, delta)
+                    } else {
+                        accumulate_wheel_steps(&mut st.wheel_accum_y, delta)
+                    };
+                }
+            }
+            0
+        });
+        if steps != 0 {
+            if is_horizontal {
+                let sb_cmd = if msg == WM_MOUSEHWHEEL {
+                    if steps > 0 {
+                        SB_LINE_NEXT
+                    } else {
+                        SB_LINE_PREV
+                    }
+                } else if steps > 0 {
+                    SB_LINE_PREV
+                } else {
+                    SB_LINE_NEXT
+                };
+                for _ in 0..steps.abs() {
+                    let _ = PostMessageW(target_hwnd, WM_HSCROLL, WPARAM(sb_cmd), LPARAM(0));
+                }
+            } else {
+                let sb_cmd = if steps > 0 {
+                    SB_LINE_PREV
+                } else {
+                    SB_LINE_NEXT
+                };
+                for _ in 0..steps.abs() {
+                    let _ = PostMessageW(target_hwnd, WM_VSCROLL, WPARAM(sb_cmd), LPARAM(0));
+                }
+            }
+        }
+    } else {
+        let lp = pack_lparam_point(target_screen_pt.x, target_screen_pt.y);
+        let _ = PostMessageW(target_hwnd, msg, wparam, lp);
+    }
 }
 
 unsafe fn forward_key_to_source(msg: u32, wparam: WPARAM, lparam: LPARAM) {
@@ -1345,9 +1531,9 @@ unsafe extern "system" fn pip_wnd_proc(
                 let _ = GetWindowRect(hwnd, &mut rc);
                 let x = (lparam.0 & 0xffff) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
-                if x >= rc.right - 12 && y >= rc.bottom - 12 {
-                    return LRESULT(HTBOTTOMRIGHT as isize);
-                }
+                return LRESULT(
+                    hit_test_resize_border(x, y, rc.left, rc.top, rc.right, rc.bottom) as isize,
+                );
             }
             LRESULT(HTCLIENT as isize)
         }
@@ -1463,7 +1649,7 @@ unsafe extern "system" fn pip_wnd_proc(
             toggle_interactive(hwnd);
             LRESULT(0)
         }
-        WM_MOUSEWHEEL => {
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
             let interactive = STATE.with(|s| {
                 s.try_borrow()
                     .ok()
@@ -1471,7 +1657,7 @@ unsafe extern "system" fn pip_wnd_proc(
                     .unwrap_or(false)
             });
             if interactive {
-                forward_wheel_to_source(hwnd, wparam, lparam);
+                forward_wheel_to_source(hwnd, msg, wparam, lparam);
             }
             LRESULT(0)
         }
@@ -1487,9 +1673,18 @@ unsafe extern "system" fn pip_wnd_proc(
                     .unwrap_or(0.5625)
             });
             let rc = &mut *(lparam.0 as *mut RECT);
-            let w = (rc.right - rc.left).max(240);
-            rc.right = rc.left + w;
-            rc.bottom = rc.top + ((w as f64) * ar).round().max(110.0) as i32 + HEADER_HEIGHT;
+            let (l, t, r, b) = constrain_sizing_rect(
+                wparam.0 as u32,
+                rc.left,
+                rc.top,
+                rc.right,
+                rc.bottom,
+                ar,
+            );
+            rc.left = l;
+            rc.top = t;
+            rc.right = r;
+            rc.bottom = b;
             LRESULT(1)
         }
         WM_KEYDOWN => {
@@ -1756,5 +1951,130 @@ mod tests {
         assert!(!should_show_wgc_surface(true, false, false));
         assert!(!should_show_wgc_surface(true, true, true));
         assert!(!should_show_wgc_surface(false, false, true));
+    }
+
+    #[test]
+    fn detects_chromium_window_classes() {
+        assert!(is_chromium_class_name("Chrome_WidgetWin_1"));
+        assert!(is_chromium_class_name("Chrome_WidgetWin_0"));
+        assert!(is_chromium_class_name("Chrome_RenderWidgetHostHWND"));
+        assert!(!is_chromium_class_name("MozillaWindowClass"));
+        assert!(!is_chromium_class_name("Notepad"));
+        assert!(!is_chromium_class_name(""));
+    }
+
+    #[test]
+    fn accumulates_wheel_deltas_and_clamps_steps() {
+        let mut accum = 0;
+        assert_eq!(accumulate_wheel_steps(&mut accum, 0), 0);
+        assert_eq!(accumulate_wheel_steps(&mut accum, 120), 1);
+        assert_eq!(accum, 0);
+
+        assert_eq!(accumulate_wheel_steps(&mut accum, -120), -1);
+        assert_eq!(accum, 0);
+
+        assert_eq!(accumulate_wheel_steps(&mut accum, -240), -2);
+        assert_eq!(accum, 0);
+
+        // Precision touchpad sub-120 accumulation
+        assert_eq!(accumulate_wheel_steps(&mut accum, -40), 0);
+        assert_eq!(accum, -40);
+        assert_eq!(accumulate_wheel_steps(&mut accum, -40), 0);
+        assert_eq!(accum, -80);
+        assert_eq!(accumulate_wheel_steps(&mut accum, -40), -1);
+        assert_eq!(accum, 0);
+
+        // Direction reversal resets stale partial delta
+        assert_eq!(accumulate_wheel_steps(&mut accum, -60), 0);
+        assert_eq!(accumulate_wheel_steps(&mut accum, 120), 1);
+        assert_eq!(accum, 0);
+
+        // Large bursts clamp to [-6, 6]
+        let mut burst_accum = 0;
+        assert_eq!(accumulate_wheel_steps(&mut burst_accum, 1200), 6);
+        assert_eq!(burst_accum, 480);
+        burst_accum = 0;
+        assert_eq!(accumulate_wheel_steps(&mut burst_accum, -1200), -6);
+        assert_eq!(burst_accum, -480);
+    }
+
+    #[test]
+    fn packs_positive_and_negative_lparam_points() {
+        let pos = pack_lparam_point(100, 200);
+        assert_eq!((pos.0 & 0xffff) as i16 as i32, 100);
+        assert_eq!(((pos.0 >> 16) & 0xffff) as i16 as i32, 200);
+
+        let neg = pack_lparam_point(-100, -50);
+        assert_eq!((neg.0 & 0xffff) as i16 as i32, -100);
+        assert_eq!(((neg.0 >> 16) & 0xffff) as i16 as i32, -50);
+    }
+
+    #[test]
+    fn hit_tests_all_eight_resize_borders_and_keeps_close_clickable() {
+        let (l, t, r, b) = (100, 100, 500, 360);
+        assert_eq!(hit_test_resize_border(l, t, l, t, r, b), HTTOPLEFT);
+        assert_eq!(hit_test_resize_border(r - 1, t, l, t, r, b), HTTOPRIGHT);
+        assert_eq!(hit_test_resize_border(l, b - 1, l, t, r, b), HTBOTTOMLEFT);
+        assert_eq!(hit_test_resize_border(r - 1, b - 1, l, t, r, b), HTBOTTOMRIGHT);
+        assert_eq!(hit_test_resize_border(l + 2, t + 100, l, t, r, b), HTLEFT);
+        assert_eq!(hit_test_resize_border(r - 2, t + 100, l, t, r, b), HTRIGHT);
+        assert_eq!(hit_test_resize_border(l + 200, t + 2, l, t, r, b), HTTOP);
+        assert_eq!(hit_test_resize_border(l + 200, b - 2, l, t, r, b), HTBOTTOM);
+        // Center of the 28×28 Close button (r - 14, t + 14) must remain clickable HTCLIENT.
+        assert_eq!(hit_test_resize_border(r - 14, t + 14, l, t, r, b), HTCLIENT);
+        // Body center
+        assert_eq!(hit_test_resize_border(l + 200, t + 150, l, t, r, b), HTCLIENT);
+    }
+
+    #[test]
+    fn constrains_sizing_rect_and_anchors_opposite_edge() {
+        let ar = 0.5625;
+        let expected_h = |w: i32| ((w as f64) * ar).round().max(110.0) as i32 + HEADER_HEIGHT;
+
+        // Left edge anchors right (500)
+        assert_eq!(
+            constrain_sizing_rect(WMSZ_LEFT, 100, 100, 500, 300, ar),
+            (100, 100, 500, 100 + expected_h(400))
+        );
+        // Right edge anchors left (100)
+        assert_eq!(
+            constrain_sizing_rect(windows::Win32::UI::WindowsAndMessaging::WMSZ_RIGHT, 100, 100, 500, 300, ar),
+            (100, 100, 500, 100 + expected_h(400))
+        );
+        // Bottom-left anchors right (500) and top (100)
+        assert_eq!(
+            constrain_sizing_rect(WMSZ_BOTTOMLEFT, 100, 100, 500, 400, ar),
+            (100, 100, 500, 100 + expected_h(400))
+        );
+        // Bottom-right anchors left (100) and top (100)
+        assert_eq!(
+            constrain_sizing_rect(windows::Win32::UI::WindowsAndMessaging::WMSZ_BOTTOMRIGHT, 100, 100, 500, 400, ar),
+            (100, 100, 500, 100 + expected_h(400))
+        );
+        // Top-left anchors right (500) and bottom (400)
+        assert_eq!(
+            constrain_sizing_rect(WMSZ_TOPLEFT, 100, 100, 500, 400, ar),
+            (100, 400 - expected_h(400), 500, 400)
+        );
+        // Top-right anchors left (100) and bottom (400)
+        assert_eq!(
+            constrain_sizing_rect(WMSZ_TOPRIGHT, 100, 100, 500, 400, ar),
+            (100, 400 - expected_h(400), 500, 400)
+        );
+        // Top edge anchors bottom (400) and left (100)
+        let (_, t_top, r_top, b_top) = constrain_sizing_rect(WMSZ_TOP, 100, 100, 500, 400, ar);
+        assert_eq!(b_top, 400);
+        assert_eq!(b_top - t_top, expected_h(r_top - 100));
+        // Bottom edge anchors top (100) and left (100)
+        let (l_bot, t_bot, r_bot, b_bot) = constrain_sizing_rect(WMSZ_BOTTOM, 100, 100, 500, 400, ar);
+        assert_eq!((l_bot, t_bot), (100, 100));
+        assert_eq!(b_bot - t_bot, expected_h(r_bot - l_bot));
+        // Width clamps to [240, 1280]
+        let (l_min, _, r_min, _) = constrain_sizing_rect(WMSZ_LEFT, 400, 100, 500, 300, ar);
+        assert_eq!(r_min - l_min, 240);
+        assert_eq!(r_min, 500);
+        let (l_max, _, r_max, _) = constrain_sizing_rect(windows::Win32::UI::WindowsAndMessaging::WMSZ_RIGHT, 100, 100, 2000, 300, ar);
+        assert_eq!(r_max - l_max, 1280);
+        assert_eq!(l_max, 100);
     }
 }
