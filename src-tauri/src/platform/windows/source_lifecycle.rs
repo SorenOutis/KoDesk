@@ -9,8 +9,8 @@ use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow,
-    SetWindowPos, ShowWindow, ShowWindowAsync, HWND_BOTTOM, HWND_TOPMOST, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
+    SetWindowPos, ShowWindow, ShowWindowAsync, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
     SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
     WPF_RESTORETOMAXIMIZED,
 };
@@ -136,43 +136,53 @@ impl SavedWindowSnapshot {
     }
 }
 
-/// Compute a safe off-screen origin strictly outside the virtual desktop bounds.
-/// Avoids `-32000`, which Chromium/Windows treat as iconic/minimized and throttle.
+/// Compute a hidden window origin keeping a 2×2px anchor tucked behind the bottom-right corner
+/// of the virtual desktop (at `HWND_BOTTOM`).
+///
+/// Leaving 0 pixels intersecting any monitor causes Windows DWM / DirectComposition to stop
+/// VSync-scheduling GPU swap-chain windows, freezing/blacking out Chromium/WGC video playback.
+/// Keeping 2×2px inside the monitor corner keeps live compositing active while staying invisible
+/// behind the taskbar.
 pub fn compute_offscreen_origin(
     virtual_left: i32,
     virtual_top: i32,
     virtual_width: i32,
+    _virtual_height: i32,
 ) -> (i32, i32) {
     (
         virtual_left
             .saturating_add(virtual_width.max(1024))
-            .saturating_add(128),
+            .saturating_sub(2),
         virtual_top,
     )
 }
 
-/// Alternate off-screen origin on the left edge of the virtual desktop for apps that clamp
-/// against the right edge. Clamped away from `-32000` so apps do not treat it as iconic.
+/// Alternate hidden window origin keeping a 2px anchor tucked inside the left monitor edge
+/// for apps that clamp against the right edge.
 pub fn compute_alternate_offscreen_origin(
     virtual_left: i32,
     virtual_top: i32,
+    _virtual_height: i32,
     window_width: i32,
 ) -> (i32, i32) {
     let raw_x = virtual_left
         .saturating_sub(window_width.max(200))
-        .saturating_sub(128);
+        .saturating_add(2);
     let safe_x = raw_x.max(-16_000);
     (safe_x, virtual_top)
 }
 
-/// Returns true when `rect` does not intersect `virtual_bounds` `(left, top, right, bottom)`.
+/// Returns true when `rect` is hidden off-screen or tucked to a minimal corner anchor (<= 16px
+/// overlap on either axis with `virtual_bounds` `(left, top, right, bottom)`).
 pub fn is_rect_offscreen(
     rect: (i32, i32, i32, i32),
     virtual_bounds: (i32, i32, i32, i32),
 ) -> bool {
     let (rl, rt, rr, rb) = rect;
     let (vl, vt, vr, vb) = virtual_bounds;
-    rr <= vl || rl >= vr || rb <= vt || rt >= vb
+    let inter_w = (rr.min(vr) - rl.max(vl)).max(0);
+    let inter_h = (rb.min(vb) - rt.max(vt)).max(0);
+    inter_w <= 16 || inter_h <= 16
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -404,7 +414,7 @@ impl SourceLifecycleManager {
         if self.hidden_requested {
             match self.phase {
                 SourceLifecyclePhase::Hiding { ticks_waiting } => {
-                    if !capture_healthy {
+                    if !capture_healthy && !is_now_minimized && ticks_waiting >= 2 {
                         self.mark_hide_failed(
                             "Capture stalled while source window was hidden.".to_string(),
                         );
@@ -424,15 +434,15 @@ impl SourceLifecycleManager {
                         return out;
                     }
                     let next = ticks_waiting.saturating_add(1);
-                    if next == 1 && !is_now_minimized {
-                        // Re-apply primary off-screen move once after async unmaximize/restore settles.
+                    if next <= 3 && !is_now_minimized {
+                        // Re-apply primary off-screen move after async unmaximize/restore settles.
                         self.phase = SourceLifecyclePhase::Hiding {
                             ticks_waiting: next,
                         };
                         out.reapply_primary_offscreen = true;
                         return out;
                     }
-                    if next == 3 && !self.tried_alt_offscreen {
+                    if next == 4 && !self.tried_alt_offscreen {
                         self.tried_alt_offscreen = true;
                         self.phase = SourceLifecyclePhase::Hiding {
                             ticks_waiting: next,
@@ -718,8 +728,8 @@ pub unsafe fn apply_hidden_mode(
         let _ = ShowWindowAsync(source_hwnd, SW_SHOWNOACTIVATE);
     }
 
-    let (vl, vt, vr, _vb) = virtual_screen_bounds();
-    let (off_x, off_y) = compute_offscreen_origin(vl, vt, vr - vl);
+    let (vl, vt, vr, vb) = virtual_screen_bounds();
+    let (off_x, off_y) = compute_offscreen_origin(vl, vt, vr - vl, vb - vt);
 
     SetWindowPos(
         source_hwnd,
@@ -763,14 +773,19 @@ pub unsafe fn apply_hidden_mode(
     Ok(snap)
 }
 
-/// Primary off-screen move targeting the right virtual screen edge (non-activating).
-/// Used on tick 1 after async unmaximize/restore so maximized windows stay hidden off-screen.
+/// Primary hidden move targeting the bottom-right virtual corner (2×2px anchor,
+/// non-activating). Unmaximizes first when zoomed (without calling `SetWindowPlacement`, which
+/// clamps windows back inside the monitor work area).
 pub unsafe fn move_to_primary_offscreen(source_hwnd: HWND, pip_hwnd: HWND) {
     if !IsWindow(source_hwnd).as_bool() {
         return;
     }
-    let (vl, vt, vr, _vb) = virtual_screen_bounds();
-    let (off_x, off_y) = compute_offscreen_origin(vl, vt, vr - vl);
+    if IsZoomed(source_hwnd).as_bool() {
+        let _ = ShowWindowAsync(source_hwnd, SW_SHOWNOACTIVATE);
+        return;
+    }
+    let (vl, vt, vr, vb) = virtual_screen_bounds();
+    let (off_x, off_y) = compute_offscreen_origin(vl, vt, vr - vl, vb - vt);
     let _ = SetWindowPos(
         source_hwnd,
         HWND_BOTTOM,
@@ -798,14 +813,17 @@ pub unsafe fn move_to_alternate_offscreen(source_hwnd: HWND, pip_hwnd: HWND) {
     if !IsWindow(source_hwnd).as_bool() {
         return;
     }
+    if IsZoomed(source_hwnd).as_bool() {
+        let _ = ShowWindowAsync(source_hwnd, SW_SHOWNOACTIVATE);
+    }
     let mut rc = RECT::default();
     let w = if GetWindowRect(source_hwnd, &mut rc).is_ok() {
         (rc.right - rc.left).max(200)
     } else {
         800
     };
-    let (vl, vt, _vr, _vb) = virtual_screen_bounds();
-    let (alt_x, alt_y) = compute_alternate_offscreen_origin(vl, vt, w);
+    let (vl, vt, _vr, vb) = virtual_screen_bounds();
+    let (alt_x, alt_y) = compute_alternate_offscreen_origin(vl, vt, vb - vt, w);
     let _ = SetWindowPos(
         source_hwnd,
         HWND_BOTTOM,
@@ -854,7 +872,7 @@ pub unsafe fn restore_from_hidden_mode(
     } else {
         SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
     };
-    let insert_after = if activate { HWND_TOPMOST } else { HWND_BOTTOM };
+    let insert_after = if activate { HWND_TOP } else { HWND_BOTTOM };
     let _ = SetWindowPos(
         source_hwnd,
         insert_after,
@@ -959,8 +977,8 @@ mod tests {
 
     #[test]
     fn computes_offscreen_origin_outside_virtual_bounds() {
-        let (x, y) = compute_offscreen_origin(0, 0, 1920);
-        assert_eq!((x, y), (2048, 0));
+        let (x, y) = compute_offscreen_origin(0, 0, 1920, 1080);
+        assert_eq!((x, y), (1918, 0));
         assert!(is_rect_offscreen((x, y, x + 400, y + 300), (0, 0, 1920, 1080)));
         assert!(!is_rect_offscreen((100, 100, 500, 400), (0, 0, 1920, 1080)));
     }
@@ -1072,16 +1090,17 @@ mod tests {
 
     #[test]
     fn alternate_offscreen_and_periodic_taskbar_reassert() {
-        let (ax, ay) = compute_alternate_offscreen_origin(0, 0, 800);
-        assert_eq!((ax, ay), (-928, 0));
+        let (ax, ay) = compute_alternate_offscreen_origin(0, 0, 1080, 800);
+        assert_eq!((ax, ay), (-798, 0));
         assert!(ax > -32_000);
         assert!(is_rect_offscreen((ax, ay, ax + 800, ay + 600), (0, 0, 1920, 1080)));
 
         let (mut m, _) = SourceLifecycleManager::new(false);
         assert!(m.request_hide());
-        let reapply = m.on_tick(false, false, false, true);
-        assert!(reapply.reapply_primary_offscreen);
-        let _ = m.on_tick(false, false, false, true);
+        for _ in 0..3 {
+            let reapply = m.on_tick(false, false, false, true);
+            assert!(reapply.reapply_primary_offscreen);
+        }
         let alt = m.on_tick(false, false, false, true);
         assert!(alt.retry_alternate_offscreen);
 

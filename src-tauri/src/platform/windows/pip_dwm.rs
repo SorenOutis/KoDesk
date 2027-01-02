@@ -2291,7 +2291,20 @@ unsafe extern "system" fn pip_wnd_proc(
             LRESULT(0)
         }
         WM_PIP_SOURCE_EVENT => {
-            run_monitor_tick(hwnd);
+            // Do not burn Hiding settle ticks on burst WinEventHook notifications; let the
+            // steady 250ms WM_TIMER drive Hiding/retry pacing.
+            let is_hiding = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| {
+                        g.as_ref()
+                            .map(|st| matches!(st.lifecycle.phase(), SourceLifecyclePhase::Hiding { .. }))
+                    })
+                    .unwrap_or(false)
+            });
+            if !is_hiding {
+                run_monitor_tick(hwnd);
+            }
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
