@@ -621,4 +621,317 @@ mod tests {
             assert!(pipeline.is_ok(), "D3D11 shader pipeline failed: {:?}", pipeline.err());
         }
     }
+
+    unsafe fn read_texture_stats(
+        device: &ID3D11Device,
+        context: &ID3D11DeviceContext,
+        src_tex: &ID3D11Texture2D,
+    ) -> Option<(f64, u32, u64)> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING,
+        };
+        let mut desc = D3D11_TEXTURE2D_DESC::default();
+        src_tex.GetDesc(&mut desc);
+        desc.Usage = D3D11_USAGE_STAGING;
+        desc.BindFlags = 0;
+        desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+        desc.MiscFlags = 0;
+
+        let mut staging: Option<ID3D11Texture2D> = None;
+        device.CreateTexture2D(&desc, None, Some(&mut staging)).ok()?;
+        let staging = staging?;
+        context.CopyResource(&staging, src_tex);
+
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        context
+            .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .ok()?;
+
+        let w = desc.Width as usize;
+        let h = desc.Height as usize;
+        let pitch = mapped.RowPitch as usize;
+        let base = mapped.pData as *const u8;
+
+        let mut luma_sum = 0.0f64;
+        let mut non_black = 0u32;
+        let mut count = 0u32;
+        let mut hash = 1469598103934665603u64;
+
+        // Sample a 12×12 interior grid (avoiding window borders/titlebar)
+        for gy in 0..12usize {
+            let y = (h * (gy + 3)) / 16;
+            if y >= h {
+                continue;
+            }
+            for gx in 0..12usize {
+                let x = (w * (gx + 2)) / 16;
+                if x >= w {
+                    continue;
+                }
+                let px = base.add(y * pitch + x * 4);
+                let b = *px as f64;
+                let g = *px.add(1) as f64;
+                let r = *px.add(2) as f64;
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                luma_sum += luma;
+                if r > 15.0 || g > 15.0 || b > 15.0 {
+                    non_black += 1;
+                }
+                // Quantized color bucket hash so minor compression noise doesn't inflate unique frames
+                let bucket = (((r as u64 / 32) << 8) | ((g as u64 / 32) << 4) | (b as u64 / 32)) + 1;
+                hash = hash.wrapping_mul(1099511628211).wrapping_add(bucket);
+                count += 1;
+            }
+        }
+        context.Unmap(&staging, 0);
+        if count == 0 {
+            return None;
+        }
+        Some((luma_sum / count as f64, non_black, hash))
+    }
+
+    #[test]
+    #[ignore = "empirical WGC pixel probe on real msedge.exe"]
+    fn wgc_pixel_probe_hiding_strategies() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+        use windows::Win32::Foundation::{BOOL, COLORREF, LPARAM, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowLongW, GetWindowRect, GetWindowThreadProcessId, IsWindowVisible,
+            SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindowAsync, GWL_EXSTYLE,
+            HWND_BOTTOM, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, SW_MAXIMIZE, SW_SHOWNOACTIVATE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        };
+        use crate::platform::windows::source_lifecycle::{
+            compute_offscreen_origin, virtual_screen_bounds, TaskbarController,
+        };
+
+        let edge_exe = [
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists())
+        .expect("msedge.exe not found");
+
+        let profile_dir = std::env::temp_dir().join(format!("kodesk-wgc-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&profile_dir);
+        let _ = std::fs::create_dir_all(&profile_dir);
+        let html_path = profile_dir.join("probe.html");
+        std::fs::write(
+            &html_path,
+            r#"<!doctype html><html><body style="margin:0;overflow:hidden"><canvas id="c" width="1280" height="720" style="width:100vw;height:100vh"></canvas><script>
+const ctx=document.getElementById('c').getContext('2d');let f=0;
+function tick(){ctx.fillStyle=(f%2===0)?'rgb(255,40,40)':'rgb(40,255,40)';ctx.fillRect(0,0,1280,720);ctx.fillStyle='#ffffff';ctx.font='bold 96px sans-serif';ctx.fillText('FRAME '+f,80,200);f++;}
+tick();setInterval(tick,120);
+</script></body></html>"#,
+        )
+        .expect("write probe html");
+        let url = format!("file:///{}", html_path.display().to_string().replace('\\', "/"));
+
+        let mut child = std::process::Command::new(edge_exe)
+            .args([
+                "--new-window",
+                "--no-first-run",
+                "--no-default-browser-check",
+                "--disable-features=CalculateNativeWinOcclusion",
+                "--disable-backgrounding-occluded-windows",
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                &format!("--user-data-dir={}", profile_dir.display()),
+                &url,
+            ])
+            .spawn()
+            .expect("spawn msedge");
+        let root_pid = child.id();
+
+        unsafe {
+            struct Search { pid: u32, found: isize }
+            unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
+                let s = &mut *(lp.0 as *mut Search);
+                if !IsWindowVisible(h).as_bool() {
+                    return BOOL(1);
+                }
+                let mut p = 0u32;
+                GetWindowThreadProcessId(h, Some(&mut p));
+                if p == s.pid {
+                    let mut rc = RECT::default();
+                    if GetWindowRect(h, &mut rc).is_ok() && (rc.right - rc.left) > 300 && (rc.bottom - rc.top) > 200 {
+                        s.found = h.0 as isize;
+                        return BOOL(0);
+                    }
+                }
+                BOOL(1)
+            }
+
+            let mut edge_raw = 0isize;
+            let dl = Instant::now() + Duration::from_secs(10);
+            while Instant::now() < dl {
+                let mut s = Search { pid: root_pid, found: 0 };
+                let _ = EnumWindows(Some(cb), LPARAM(&mut s as *mut Search as isize));
+                if s.found != 0 {
+                    edge_raw = s.found;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_ne!(edge_raw, 0, "could not find msedge HWND");
+            let edge = HWND(edge_raw as *mut c_void);
+            std::thread::sleep(Duration::from_millis(1200)); // let canvas start animating
+
+            let tb = TaskbarController::new().ok();
+            let orig_ex = GetWindowLongW(edge, GWL_EXSTYLE);
+            let mut orig_rc = RECT::default();
+            let _ = GetWindowRect(edge, &mut orig_rc);
+
+            let parent_hinst = GetModuleHandleW(None).unwrap();
+            let parent_cls = w!("KoDeskWgcProbeParent");
+            unsafe extern "system" fn probe_wnd_proc(
+                h: HWND,
+                m: u32,
+                w: WPARAM,
+                l: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(h, m, w, l)
+            }
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(probe_wnd_proc),
+                hInstance: parent_hinst.into(),
+                lpszClassName: parent_cls,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let parent = CreateWindowExW(
+                Default::default(),
+                parent_cls,
+                w!("Probe"),
+                windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
+                0,
+                0,
+                320,
+                200,
+                None,
+                None,
+                parent_hinst,
+                None,
+            )
+            .expect("probe parent");
+
+            let mut renderer = WgcRenderer::new(parent, edge, 0, 0, 320, 200, 0x8001).expect("WgcRenderer::new");
+
+            let sample_mode = |r: &mut WgcRenderer, label: &str| {
+                // Drain old frames first
+                r.drain_without_present();
+                std::thread::sleep(Duration::from_millis(250));
+                let mut hashes = HashSet::new();
+                let mut frames = 0u32;
+                let mut max_luma = 0.0f64;
+                let mut max_non_black = 0u32;
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(1200) {
+                    if let Ok(frame) = r.frame_pool.TryGetNextFrame() {
+                        if let Ok(surface) = frame.Surface() {
+                            if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
+                                if let Ok(tex) = access.GetInterface::<ID3D11Texture2D>() {
+                                    if let Some((luma, nb, h)) = read_texture_stats(&r.d3d_device, &r.d3d_context, &tex) {
+                                        frames += 1;
+                                        if luma > max_luma { max_luma = luma; }
+                                        if nb > max_non_black { max_non_black = nb; }
+                                        hashes.insert(h);
+                                    }
+                                }
+                            }
+                        }
+                        let _ = frame.Close();
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                eprintln!(
+                    "PROBE | {label:32} | frames={frames:2} | unique_hashes={:2} | max_luma={max_luma:6.1} | max_non_black={max_non_black:3}/144",
+                    hashes.len()
+                );
+            };
+
+            let (vl, vt, vr, vb) = virtual_screen_bounds();
+
+            // Mode A: Normal visible on-screen at HWND_BOTTOM
+            let _ = SetWindowPos(edge, HWND_BOTTOM, 100, 100, 960, 600, SWP_NOACTIVATE);
+            std::thread::sleep(Duration::from_millis(300));
+            sample_mode(&mut renderer, "A: on-screen HWND_BOTTOM");
+
+            // Mode B: 2px right-bezel anchor (current code)
+            let (ox, oy) = compute_offscreen_origin(vl, vt, vr - vl, vb - vt);
+            let _ = SetWindowPos(edge, HWND_BOTTOM, ox, oy, 960, 600, SWP_NOACTIVATE);
+            std::thread::sleep(Duration::from_millis(350));
+            sample_mode(&mut renderer, "B: 2px right-bezel (vr-2, 0)");
+
+            // Mode C: Completely off-screen (vr + 128, 0)
+            let _ = SetWindowPos(edge, HWND_BOTTOM, vr + 128, 0, 960, 600, SWP_NOACTIVATE);
+            std::thread::sleep(Duration::from_millis(350));
+            sample_mode(&mut renderer, "C: full off-screen (vr+128, 0)");
+
+            // Mode D: On-screen HWND_BOTTOM + WS_EX_LAYERED (alpha=1) + WS_EX_TRANSPARENT + DeleteTab
+            let _ = SetWindowPos(edge, HWND_BOTTOM, 100, 100, 960, 600, SWP_NOACTIVATE);
+            let _ = SetWindowLongW(edge, GWL_EXSTYLE, orig_ex | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32);
+            let _ = SetLayeredWindowAttributes(edge, COLORREF(0), 1, LWA_ALPHA);
+            let _ = SetWindowPos(edge, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED);
+            if let Some(ref t) = tb { let _ = t.delete_tab(edge); }
+            std::thread::sleep(Duration::from_millis(350));
+            // Sample and assert Mode D delivers real non-black, live-animating frames!
+            renderer.drain_without_present();
+            std::thread::sleep(Duration::from_millis(250));
+            let mut d_hashes = HashSet::new();
+            let mut d_frames = 0u32;
+            let mut d_max_luma = 0.0f64;
+            let mut d_max_nb = 0u32;
+            let d_start = Instant::now();
+            while d_start.elapsed() < Duration::from_millis(1200) {
+                if let Ok(frame) = renderer.frame_pool.TryGetNextFrame() {
+                    if let Ok(surface) = frame.Surface() {
+                        if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
+                            if let Ok(tex) = access.GetInterface::<ID3D11Texture2D>() {
+                                if let Some((luma, nb, h)) = read_texture_stats(&renderer.d3d_device, &renderer.d3d_context, &tex) {
+                                    d_frames += 1;
+                                    if luma > d_max_luma { d_max_luma = luma; }
+                                    if nb > d_max_nb { d_max_nb = nb; }
+                                    d_hashes.insert(h);
+                                }
+                            }
+                        }
+                    }
+                    let _ = frame.Close();
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            eprintln!(
+                "PROBE | D: alpha=1+TRANSP+DeleteTab      | frames={d_frames:2} | unique_hashes={:2} | max_luma={d_max_luma:6.1} | max_non_black={d_max_nb:3}/144",
+                d_hashes.len()
+            );
+            assert!(d_frames >= 5, "Mode D delivered too few WGC frames: {d_frames}");
+            assert!(d_max_luma > 20.0, "Mode D WGC frame appears black/dim: max_luma={d_max_luma}");
+            assert!(d_max_nb >= 48, "Mode D WGC frame has too few non-black pixels: {d_max_nb}/144");
+            assert!(d_hashes.len() >= 2, "Mode D WGC frame appears frozen: unique_hashes={}", d_hashes.len());
+
+            // Mode E: On-screen HWND_BOTTOM + WS_EX_LAYERED (alpha=1) WITHOUT WS_EX_TRANSPARENT
+            let _ = SetWindowLongW(edge, GWL_EXSTYLE, orig_ex | WS_EX_LAYERED.0 as i32);
+            let _ = SetLayeredWindowAttributes(edge, COLORREF(0), 1, LWA_ALPHA);
+            std::thread::sleep(Duration::from_millis(350));
+            sample_mode(&mut renderer, "E: alpha=1 only + DeleteTab");
+
+            // Restore Edge cleanly
+            let _ = SetLayeredWindowAttributes(edge, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetWindowLongW(edge, GWL_EXSTYLE, orig_ex);
+            let _ = SetWindowPos(edge, HWND_TOP, orig_rc.left, orig_rc.top, orig_rc.right - orig_rc.left, orig_rc.bottom - orig_rc.top, SWP_NOACTIVATE | SWP_FRAMECHANGED);
+            if let Some(ref t) = tb { let _ = t.add_tab(edge); }
+            let _ = ShowWindowAsync(edge, SW_SHOWNOACTIVATE);
+            let _ = SW_MAXIMIZE;
+
+            drop(renderer);
+            let _ = DestroyWindow(parent);
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&profile_dir);
+    }
 }

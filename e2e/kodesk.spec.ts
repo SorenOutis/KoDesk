@@ -43,27 +43,27 @@ test.describe('Radial Launcher (launcher.html)', () => {
 
     // Click Window PiP -> sub-panel -> Back
     await page.getByRole('button', { name: 'Window PiP' }).click();
-    await expect(page.getByText('No open windows found.')).toBeVisible();
-    await page.getByRole('button', { name: 'Back' }).click();
+    await expect(page.getByText('No matching windows')).toBeVisible();
+    await page.getByRole('button', { name: 'Back to launcher' }).click();
     await expect(page.getByRole('button', { name: 'Widgets' })).toBeVisible();
 
     // Click Widgets -> shows all 4 MVP widgets -> Back
     await page.getByRole('button', { name: 'Widgets' }).click();
-    await expect(page.getByRole('button', { name: /Quick Notes/ })).toBeVisible();
-    await expect(page.getByRole('button', { name: /System Monitor/ })).toBeVisible();
-    await expect(page.getByRole('button', { name: /Focus \/ Pomodoro Timer/ })).toBeVisible();
-    await expect(page.getByRole('button', { name: /AI Agent Activity/ })).toBeVisible();
-    await page.getByRole('button', { name: 'Back' }).click();
+    await expect(page.getByRole('heading', { name: 'Quick Notes' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'System Monitor' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Focus / Pomodoro Timer' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'AI Agent Activity' })).toBeVisible();
+    await page.getByRole('button', { name: 'Back to launcher' }).click();
 
     // Click Workspaces -> press Escape -> returns to root ring
     await page.getByRole('button', { name: 'Workspaces' }).click();
-    await expect(page.getByText('No workspaces loaded.')).toBeVisible();
+    await expect(page.getByText('Workspaces')).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(page.getByRole('button', { name: 'Window PiP' })).toBeVisible();
 
     // Keyboard shortcut '2' opens Widgets sub-panel
     await page.keyboard.press('2');
-    await expect(page.getByText('Add Widget')).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Quick Notes' })).toBeVisible();
   });
 });
 

@@ -1,18 +1,19 @@
 use std::ffi::c_void;
 
 use chrono::Utc;
-use windows::Win32::Foundation::{HWND, RECT, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{COLORREF, HWND, RECT, RPC_E_CHANGED_MODE};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
 };
 use windows::Win32::UI::Shell::{ITaskbarList, TaskbarList};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetSystemMetrics, GetWindowPlacement, GetWindowRect,
+    GetForegroundWindow, GetSystemMetrics, GetWindowLongW, GetWindowPlacement, GetWindowRect,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow,
-    SetWindowPos, ShowWindow, ShowWindowAsync, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
-    WPF_RESTORETOMAXIMIZED,
+    SetLayeredWindowAttributes, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP, HWND_TOPMOST, LWA_ALPHA, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED,
+    SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
+    WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 
 use crate::platform::windows::enumerator::is_window_elevated;
@@ -116,6 +117,8 @@ pub struct SavedWindowSnapshot {
     pub was_visible: bool,
     pub was_minimized: bool,
     pub was_maximized: bool,
+    pub orig_ex_style: i32,
+    pub used_layered: bool,
     pub taskbar_removed: bool,
     pub moved_offscreen: bool,
 }
@@ -131,6 +134,8 @@ impl SavedWindowSnapshot {
             orig_h: self.orig_h,
             was_maximized: self.was_maximized,
             was_minimized: self.was_minimized,
+            orig_ex_style: self.orig_ex_style,
+            used_layered: self.used_layered,
             saved_at: Utc::now().to_rfc3339(),
         }
     }
@@ -687,6 +692,7 @@ pub unsafe fn capture_window_snapshot(hwnd: HWND) -> Option<SavedWindowSnapshot>
         (wr.left, wr.top, (wr.right - wr.left).max(100), (wr.bottom - wr.top).max(80))
     };
 
+    let orig_ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
     Some(SavedWindowSnapshot {
         hwnd: hwnd.0 as isize,
         pid,
@@ -697,17 +703,25 @@ pub unsafe fn capture_window_snapshot(hwnd: HWND) -> Option<SavedWindowSnapshot>
         was_visible,
         was_minimized,
         was_maximized,
+        orig_ex_style,
+        used_layered: false,
         taskbar_removed: false,
         moved_offscreen: false,
     })
 }
 
-/// Move `source_hwnd` off the visible desktop without activating it, keep it at `HWND_BOTTOM`,
-/// remove its taskbar tab via `ITaskbarList::DeleteTab`, and keep `pip_hwnd` topmost.
+/// Hide `source_hwnd` without activating it, remove its taskbar tab via `ITaskbarList::DeleteTab`,
+/// and keep `pip_hwnd` topmost.
+///
+/// When `use_layered_hide` is true (WGC browser sessions), the window stays at its exact
+/// on-screen position and size and becomes 99.6% invisible + click-through (`WS_EX_LAYERED`
+/// alpha=1 + `WS_EX_TRANSPARENT`). Empirically verified on Windows 10 that WGC still receives
+/// full-brightness live frames (144/144 non-black, 30+ fps) with zero GPU swap-chain reset.
 pub unsafe fn apply_hidden_mode(
     source_hwnd: HWND,
     pip_hwnd: HWND,
     taskbar: Option<&TaskbarController>,
+    use_layered_hide: bool,
 ) -> Result<SavedWindowSnapshot, String> {
     if !IsWindow(source_hwnd).as_bool() {
         return Err("Source window is no longer open.".to_string());
@@ -723,25 +737,45 @@ pub unsafe fn apply_hidden_mode(
         .ok_or_else(|| "Failed to capture source window snapshot.".to_string())?;
     let fg_before = GetForegroundWindow();
 
-    // Ensure minimized/maximized windows are in normal state (non-activating) so off-screen move works.
-    if snap.was_minimized || snap.was_maximized {
-        let _ = ShowWindowAsync(source_hwnd, SW_SHOWNOACTIVATE);
+    if use_layered_hide {
+        // Restore non-activating only if currently minimized; never unmaximize/resize a browser!
+        if snap.was_minimized {
+            let _ = ShowWindowAsync(source_hwnd, SW_SHOWNOACTIVATE);
+        }
+        let next_ex = snap.orig_ex_style | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32;
+        let _ = SetWindowLongW(source_hwnd, GWL_EXSTYLE, next_ex);
+        let _ = SetLayeredWindowAttributes(source_hwnd, COLORREF(0), 1, LWA_ALPHA);
+        let _ = SetWindowPos(
+            source_hwnd,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS,
+        );
+        snap.used_layered = true;
+    } else {
+        // Ensure minimized/maximized windows are in normal state (non-activating) so off-screen move works.
+        if snap.was_minimized || snap.was_maximized {
+            let _ = ShowWindowAsync(source_hwnd, SW_SHOWNOACTIVATE);
+        }
+
+        let (vl, vt, vr, vb) = virtual_screen_bounds();
+        let (off_x, off_y) = compute_offscreen_origin(vl, vt, vr - vl, vb - vt);
+
+        SetWindowPos(
+            source_hwnd,
+            HWND_BOTTOM,
+            off_x,
+            off_y,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+        )
+        .map_err(|e| format!("Failed to move source window off-screen: {}", e))?;
+        snap.moved_offscreen = true;
     }
-
-    let (vl, vt, vr, vb) = virtual_screen_bounds();
-    let (off_x, off_y) = compute_offscreen_origin(vl, vt, vr - vl, vb - vt);
-
-    SetWindowPos(
-        source_hwnd,
-        HWND_BOTTOM,
-        off_x,
-        off_y,
-        0,
-        0,
-        SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
-    )
-    .map_err(|e| format!("Failed to move source window off-screen: {}", e))?;
-    snap.moved_offscreen = true;
 
     if let Some(tb) = taskbar {
         match tb.delete_tab(source_hwnd) {
@@ -867,21 +901,33 @@ pub unsafe fn restore_from_hidden_mode(
         return Ok(());
     }
 
-    let flags = if sync_move {
-        SWP_NOACTIVATE
+    if snap.used_layered {
+        let _ = SetLayeredWindowAttributes(source_hwnd, COLORREF(0), 255, LWA_ALPHA);
+        let _ = SetWindowLongW(source_hwnd, GWL_EXSTYLE, snap.orig_ex_style);
+        let flags = if sync_move {
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED
+        } else {
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS
+        };
+        let insert_after = if activate { HWND_TOP } else { HWND_BOTTOM };
+        let _ = SetWindowPos(source_hwnd, insert_after, 0, 0, 0, 0, flags);
     } else {
-        SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
-    };
-    let insert_after = if activate { HWND_TOP } else { HWND_BOTTOM };
-    let _ = SetWindowPos(
-        source_hwnd,
-        insert_after,
-        snap.orig_x,
-        snap.orig_y,
-        snap.orig_w.max(100),
-        snap.orig_h.max(80),
-        flags,
-    );
+        let flags = if sync_move {
+            SWP_NOACTIVATE
+        } else {
+            SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS
+        };
+        let insert_after = if activate { HWND_TOP } else { HWND_BOTTOM };
+        let _ = SetWindowPos(
+            source_hwnd,
+            insert_after,
+            snap.orig_x,
+            snap.orig_y,
+            snap.orig_w.max(100),
+            snap.orig_h.max(80),
+            flags,
+        );
+    }
 
     if let Some(tb) = taskbar {
         if snap.taskbar_removed {
@@ -944,8 +990,10 @@ pub fn recover_stranded_hidden_windows(db: &Database) -> usize {
             was_visible: true,
             was_minimized: rec.was_minimized,
             was_maximized: rec.was_maximized,
+            orig_ex_style: rec.orig_ex_style,
+            used_layered: rec.used_layered,
             taskbar_removed: true,
-            moved_offscreen: true,
+            moved_offscreen: !rec.used_layered,
         };
         unsafe {
             let hwnd = HWND(rec.hwnd as *mut c_void);

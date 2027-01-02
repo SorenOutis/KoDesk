@@ -47,6 +47,16 @@ impl Database {
         conn.execute_batch(MIGRATION_001)
             .map_err(|e| e.to_string())?;
 
+        // Idempotent column migrations for existing hidden_window_recovery tables
+        let _ = conn.execute(
+            "ALTER TABLE hidden_window_recovery ADD COLUMN orig_ex_style INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE hidden_window_recovery ADD COLUMN used_layered INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+
         let now = Utc::now().to_rfc3339();
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
@@ -510,8 +520,8 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT OR REPLACE INTO hidden_window_recovery
-             (hwnd, pid, orig_x, orig_y, orig_w, orig_h, was_maximized, was_minimized, saved_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+             (hwnd, pid, orig_x, orig_y, orig_w, orig_h, was_maximized, was_minimized, orig_ex_style, used_layered, saved_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 rec.hwnd as i64,
                 rec.pid as i64,
@@ -521,6 +531,8 @@ impl Database {
                 rec.orig_h,
                 if rec.was_maximized { 1 } else { 0 },
                 if rec.was_minimized { 1 } else { 0 },
+                rec.orig_ex_style as i64,
+                if rec.used_layered { 1 } else { 0 },
                 rec.saved_at,
             ],
         )
@@ -544,7 +556,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT hwnd, pid, orig_x, orig_y, orig_w, orig_h, was_maximized, was_minimized, saved_at
+                "SELECT hwnd, pid, orig_x, orig_y, orig_w, orig_h, was_maximized, was_minimized, orig_ex_style, used_layered, saved_at
                  FROM hidden_window_recovery",
             )
             .map_err(|e| e.to_string())?;
@@ -559,7 +571,9 @@ impl Database {
                     orig_h: r.get(5)?,
                     was_maximized: r.get::<_, i64>(6)? != 0,
                     was_minimized: r.get::<_, i64>(7)? != 0,
-                    saved_at: r.get(8)?,
+                    orig_ex_style: r.get::<_, i64>(8)? as i32,
+                    used_layered: r.get::<_, i64>(9)? != 0,
+                    saved_at: r.get(10)?,
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -635,6 +649,8 @@ mod tests {
             orig_h: 600,
             was_maximized: true,
             was_minimized: false,
+            orig_ex_style: 0x0004_0100,
+            used_layered: true,
             saved_at: Utc::now().to_rfc3339(),
         };
         db.save_hidden_window_recovery(&rec).unwrap();

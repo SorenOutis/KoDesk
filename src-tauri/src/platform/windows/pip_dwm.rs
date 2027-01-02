@@ -1056,7 +1056,10 @@ unsafe fn enable_hidden_mode_inner(pip_hwnd: HWND, force_apply: bool) {
     let res = STATE.with(|s| {
         if let Ok(guard) = s.try_borrow() {
             if let Some(st) = guard.as_ref() {
-                return apply_hidden_mode(src, pip_hwnd, st.taskbar.as_ref());
+                // Use layered invisible (alpha=1 + WS_EX_TRANSPARENT) for WGC browser sessions so
+                // the GPU swap chain never resets/blacks out, while keeping DWM windows off-screen.
+                let use_layered = st.wgc.is_some();
+                return apply_hidden_mode(src, pip_hwnd, st.taskbar.as_ref(), use_layered);
             }
         }
         Err("PiP state unavailable.".to_string())
@@ -1065,13 +1068,17 @@ unsafe fn enable_hidden_mode_inner(pip_hwnd: HWND, force_apply: bool) {
     match res {
         Ok(snap) => {
             let mut r = RECT::default();
-            let already_offscreen = !IsIconic(src).as_bool()
-                && GetWindowRect(src, &mut r).is_ok()
-                && is_rect_offscreen((r.left, r.top, r.right, r.bottom), virtual_screen_bounds());
+            let already_hidden = if snap.used_layered {
+                !IsIconic(src).as_bool()
+            } else {
+                !IsIconic(src).as_bool()
+                    && GetWindowRect(src, &mut r).is_ok()
+                    && is_rect_offscreen((r.left, r.top, r.right, r.bottom), virtual_screen_bounds())
+            };
             let db_opt = STATE.with(|s| {
                 if let Ok(mut guard) = s.try_borrow_mut() {
                     if let Some(st) = guard.as_mut() {
-                        if already_offscreen {
+                        if already_hidden {
                             st.lifecycle.mark_hide_succeeded(snap.clone());
                         } else {
                             // Keep phase in Hiding so tick 1 re-applies off-screen move after
@@ -2168,14 +2175,22 @@ unsafe fn run_monitor_tick(hwnd: HWND) {
 
     let is_min = IsIconic(source_hwnd).as_bool();
     let src_is_fg = GetForegroundWindow() == source_hwnd;
-    let mut is_offscreen = false;
-    let mut src_rect = RECT::default();
-    if GetWindowRect(source_hwnd, &mut src_rect).is_ok() {
-        let vb = virtual_screen_bounds();
-        is_offscreen = is_rect_offscreen(
-            (src_rect.left, src_rect.top, src_rect.right, src_rect.bottom),
-            vb,
-        );
+    let used_layered = STATE.with(|s| {
+        s.try_borrow()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|st| st.lifecycle.snapshot().map(|sn| sn.used_layered)))
+            .unwrap_or(false)
+    });
+    let mut is_offscreen = used_layered && !is_min;
+    if !used_layered {
+        let mut src_rect = RECT::default();
+        if GetWindowRect(source_hwnd, &mut src_rect).is_ok() {
+            let vb = virtual_screen_bounds();
+            is_offscreen = is_rect_offscreen(
+                (src_rect.left, src_rect.top, src_rect.right, src_rect.bottom),
+                vb,
+            );
+        }
     }
     let capture_healthy = if let Some(t) = thumb_handle {
         DwmQueryThumbnailSourceSize(t)
@@ -3672,7 +3687,7 @@ mod tests {
 
                 let mut orig_rc = RECT::default();
                 GetWindowRect(ext.hwnd(), &mut orig_rc).expect("orig rect");
-                let snap = apply_hidden_mode(ext.hwnd(), HWND::default(), None)
+                let snap = apply_hidden_mode(ext.hwnd(), HWND::default(), None, false)
                     .expect("apply_hidden_mode");
                 db.save_hidden_window_recovery(&snap.to_recovery_record())
                     .expect("save recovery");
@@ -3933,60 +3948,68 @@ mod tests {
                     let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
                     eprintln!("Edge PiP engine={engine} fallback={fallback:?} hwnd={edge_hwnd:?}");
 
-                    // 1. Maximized Edge must auto-hide off-screen on WGC PiP start without
-                    //    falsely falling back to CompatibilityFallback before frame 1 arrives.
-                    let vb = virtual_screen_bounds();
-                    let moved_offscreen = wait_until(Duration::from_secs(3), || {
-                        let mut r = RECT::default();
-                        !IsIconic(edge_hwnd).as_bool()
-                            && GetWindowRect(edge_hwnd, &mut r).is_ok()
-                            && is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                    // 1. Maximized Edge must enter layered-invisible hidden mode (WS_EX_LAYERED |
+                    //    WS_EX_TRANSPARENT) while staying on-screen so WGC stays live & non-black.
+                    let layered_flags = (windows::Win32::UI::WindowsAndMessaging::WS_EX_LAYERED.0
+                        | windows::Win32::UI::WindowsAndMessaging::WS_EX_TRANSPARENT.0)
+                        as i32;
+                    let is_layered_hidden = wait_until(Duration::from_secs(3), || {
+                        let ex = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
+                            edge_hwnd,
+                            windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                        );
+                        !IsIconic(edge_hwnd).as_bool() && (ex & layered_flags) == layered_flags
                     });
-                    eprintln!("Edge maximized auto-hide offscreen={moved_offscreen}");
+                    eprintln!("Edge maximized auto-hide layered_hidden={is_layered_hidden}");
                     assert!(
-                        moved_offscreen,
-                        "maximized Edge window did not auto-hide off-screen on WGC PiP start"
+                        is_layered_hidden,
+                        "maximized Edge window did not enter layered-invisible hidden mode"
                     );
                     assert_eq!(db.list_hidden_window_recoveries().unwrap().len(), 1);
 
-                    // 2. FocusSource restores Edge on-screen and clears recovery journal
+                    // 2. FocusSource restores Edge style (removes WS_EX_TRANSPARENT) and clears journal
                     pip.send(PipCommand::FocusSource).expect("focus Edge");
                     assert!(
                         wait_until(Duration::from_secs(3), || {
-                            let mut r = RECT::default();
-                            GetWindowRect(edge_hwnd, &mut r).is_ok()
-                                && !is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                            let ex = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
+                                edge_hwnd,
+                                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                            );
+                            (ex & layered_flags) != layered_flags
                         }),
-                        "FocusSource did not restore Edge on-screen"
+                        "FocusSource did not restore Edge ex_style"
                     );
                     assert!(wait_until(Duration::from_secs(2), || {
                         db.list_hidden_window_recoveries().unwrap().is_empty()
                     }));
 
-                    // 3. Minimizing Edge auto-hides it off-screen again (not stuck visible or iconic)
+                    // 3. Minimizing Edge re-enters layered-invisible hidden mode
                     let _ = ShowWindowAsync(edge_hwnd, SW_MINIMIZE);
                     assert!(
                         wait_until(Duration::from_secs(4), || {
-                            let mut r = RECT::default();
-                            !IsIconic(edge_hwnd).as_bool()
-                                && GetWindowRect(edge_hwnd, &mut r).is_ok()
-                                && is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                            let ex = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
+                                edge_hwnd,
+                                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                            );
+                            !IsIconic(edge_hwnd).as_bool() && (ex & layered_flags) == layered_flags
                         }),
-                        "Edge window did not auto-hide off-screen on minimize"
+                        "Edge window did not re-enter layered-invisible hidden mode on minimize"
                     );
 
-                    // 4. Closing PiP restores Edge on-screen and clears recovery journal
+                    // 4. Closing PiP restores Edge ex_style and clears recovery journal
                     let _ = pip.send(PipCommand::Close);
                     let _ = wait_until(Duration::from_secs(3), || {
                         closed_seen.load(Ordering::Acquire) && !IsWindow(pip_hwnd).as_bool()
                     });
                     assert!(
                         wait_until(Duration::from_secs(3), || {
-                            let mut r = RECT::default();
-                            GetWindowRect(edge_hwnd, &mut r).is_ok()
-                                && !is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                            let ex = windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
+                                edge_hwnd,
+                                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+                            );
+                            (ex & layered_flags) != layered_flags
                         }),
-                        "Edge window did not restore on-screen after closing PiP"
+                        "Edge window ex_style was not restored after closing PiP"
                     );
                     assert!(db.list_hidden_window_recoveries().unwrap().is_empty());
                     // Let Edge PiP WinRT teardown settle before subsequent WGC tests run.

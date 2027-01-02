@@ -90,5 +90,7 @@ CREATE TABLE IF NOT EXISTS hidden_window_recovery (
     orig_h INTEGER NOT NULL,
     was_maximized INTEGER NOT NULL DEFAULT 0,
     was_minimized INTEGER NOT NULL DEFAULT 0,
+    orig_ex_style INTEGER NOT NULL DEFAULT 0,
+    used_layered INTEGER NOT NULL DEFAULT 0,
     saved_at TEXT NOT NULL
 );

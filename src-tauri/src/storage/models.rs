@@ -113,5 +113,7 @@ pub struct HiddenWindowRecoveryRecord {
     pub orig_h: i32,
     pub was_maximized: bool,
     pub was_minimized: bool,
+    pub orig_ex_style: i32,
+    pub used_layered: bool,
     pub saved_at: String,
 }
