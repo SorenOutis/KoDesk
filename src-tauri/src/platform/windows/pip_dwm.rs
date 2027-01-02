@@ -19,7 +19,10 @@ use windows::Win32::Graphics::Gdi::{
     FW_NORMAL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, ReleaseCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    IsWindowEnabled, ReleaseCapture, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_D, VK_ESCAPE, VK_LWIN,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumChildWindows, GetClassNameW, GetClientRect, GetCursorPos,
@@ -64,18 +67,20 @@ const MENU_OPACITY_100: u32 = 1006;
 const MENU_OPACITY_85: u32 = 1007;
 const MENU_OPACITY_65: u32 = 1008;
 const MENU_CLOSE: u32 = 1009;
+const MENU_SHOW_DESKTOP: u32 = 1010;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeaderHit {
     None,
     Drag,
+    ShowDesktop,
     Interactive,
     Focus,
     ResizePreset,
     Close,
 }
 
-/// Pure, unit-tested hit test for the 28px PiP header bar (4 button slots on the right).
+/// Pure, unit-tested hit test for the 28px PiP header bar (5 button slots on the right).
 pub fn hit_test_header(x: i32, y: i32, width: i32) -> HeaderHit {
     if y < 0 || y >= HEADER_HEIGHT || x < 0 || x >= width {
         return HeaderHit::None;
@@ -88,6 +93,8 @@ pub fn hit_test_header(x: i32, y: i32, width: i32) -> HeaderHit {
         HeaderHit::Focus
     } else if x >= width - BTN_WIDTH * 4 {
         HeaderHit::Interactive
+    } else if x >= width - BTN_WIDTH * 5 {
+        HeaderHit::ShowDesktop
     } else {
         HeaderHit::Drag
     }
@@ -602,6 +609,69 @@ unsafe fn restore_source_behind(hwnd: HWND) {
     }
 }
 
+unsafe fn toggle_show_desktop(pip_hwnd: HWND) {
+    let inputs = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_D,
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_D,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VK_LWIN,
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        },
+    ];
+    let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    let _ = SetWindowPos(
+        pip_hwnd,
+        HWND_TOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+    );
+}
+
 unsafe fn toggle_interactive(hwnd: HWND) {
     let next_cb = STATE.with(|s| {
         if let Ok(mut guard) = s.try_borrow_mut() {
@@ -1039,7 +1109,7 @@ unsafe fn paint_pip_window(hwnd: HWND) {
     let mut title_rc = RECT {
         left: 10,
         top: 0,
-        right: (w - BTN_WIDTH * 4 - 6).max(20),
+        right: (w - BTN_WIDTH * 5 - 6).max(20),
         bottom: HEADER_HEIGHT,
     };
     let _ = DrawTextW(
@@ -1049,13 +1119,27 @@ unsafe fn paint_pip_window(hwnd: HWND) {
         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
     );
 
-    // 4 Header buttons: Interactive (●/◎), Focus (↗), Size toggle (⊞), Close (×)
+    // 5 Header buttons: Show Desktop (▭), Interactive (●/◎), Focus (↗), Size toggle (⊞), Close (×)
     let muted_color = if interactive {
         COLORREF(0x00ffffff)
     } else {
         COLORREF(0x00b4a9a1)
     };
     let _ = SetTextColor(hdc, muted_color);
+    let mut btn_desk_rc = RECT {
+        left: w - BTN_WIDTH * 5,
+        top: 0,
+        right: w - BTN_WIDTH * 4,
+        bottom: HEADER_HEIGHT,
+    };
+    let mut desk_glyph: Vec<u16> = "▭".encode_utf16().collect();
+    let _ = DrawTextW(
+        hdc,
+        &mut desk_glyph,
+        &mut btn_desk_rc,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
     let mut btn_int_rc = RECT {
         left: w - BTN_WIDTH * 4,
         top: 0,
@@ -1312,6 +1396,12 @@ unsafe fn show_context_menu(hwnd: HWND) {
         );
     }
     let _ = AppendMenuW(menu, MF_STRING, MENU_FOCUS as usize, w!("Focus Original Window"));
+    let _ = AppendMenuW(
+        menu,
+        MF_STRING,
+        MENU_SHOW_DESKTOP as usize,
+        w!("Show Desktop (Keep PiP Live)"),
+    );
     let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
     let _ = AppendMenuW(menu, MF_STRING, MENU_COMPACT as usize, w!("Compact (320px)"));
     let _ = AppendMenuW(menu, MF_STRING, MENU_EXPANDED as usize, w!("Expanded (560px)"));
@@ -1384,6 +1474,9 @@ unsafe fn show_context_menu(hwnd: HWND) {
             }) {
                 focus_source(src);
             }
+        }
+        MENU_SHOW_DESKTOP => {
+            toggle_show_desktop(hwnd);
         }
         MENU_COMPACT => {
             let ar = STATE.with(|s| {
@@ -1547,6 +1640,9 @@ unsafe extern "system" fn pip_wnd_proc(
             match hit_test_header(x, y, w) {
                 HeaderHit::Close => {
                     let _ = DestroyWindow(hwnd);
+                }
+                HeaderHit::ShowDesktop => {
+                    toggle_show_desktop(hwnd);
                 }
                 HeaderHit::Interactive => {
                     toggle_interactive(hwnd);
@@ -1883,12 +1979,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn header_hit_testing_matches_four_button_slots() {
+    fn header_hit_testing_matches_five_button_slots() {
         assert_eq!(hit_test_header(10, 10, 420), HeaderHit::Drag);
         assert_eq!(hit_test_header(420 - 10, 10, 420), HeaderHit::Close);
         assert_eq!(hit_test_header(420 - 40, 10, 420), HeaderHit::ResizePreset);
         assert_eq!(hit_test_header(420 - 70, 10, 420), HeaderHit::Focus);
         assert_eq!(hit_test_header(420 - 98, 10, 420), HeaderHit::Interactive);
+        assert_eq!(hit_test_header(420 - 126, 10, 420), HeaderHit::ShowDesktop);
         assert_eq!(hit_test_header(10, HEADER_HEIGHT + 5, 420), HeaderHit::None);
     }
 
