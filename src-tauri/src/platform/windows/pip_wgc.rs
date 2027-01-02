@@ -187,18 +187,20 @@ unsafe fn create_backbuffer_rtv(
 }
 
 pub struct WgcRenderer {
-    child_hwnd: HWND,
-    d3d_device: ID3D11Device,
-    d3d_context: ID3D11DeviceContext,
-    swap_chain: IDXGISwapChain1,
+    // Field declaration order controls Rust drop order: tear down WGC/WinRT first,
+    // then RTV/swap-chain/shaders, then D3D11 context, and D3D11 device last.
+    session: GraphicsCaptureSession,
+    frame_pool: Direct3D11CaptureFramePool,
+    _item: GraphicsCaptureItem,
+    winrt_device: IDirect3DDevice,
     rtv: Option<ID3D11RenderTargetView>,
+    swap_chain: IDXGISwapChain1,
     vs: ID3D11VertexShader,
     ps: ID3D11PixelShader,
     sampler: ID3D11SamplerState,
-    winrt_device: IDirect3DDevice,
-    frame_pool: Direct3D11CaptureFramePool,
-    session: GraphicsCaptureSession,
-    _item: GraphicsCaptureItem,
+    d3d_context: ID3D11DeviceContext,
+    d3d_device: ID3D11Device,
+    child_hwnd: HWND,
     frame_event_token: EventRegistrationToken,
     frame_pending: Arc<AtomicBool>,
     src_size: SizeInt32,
@@ -573,9 +575,10 @@ impl WgcRenderer {
 
 impl Drop for WgcRenderer {
     fn drop(&mut self) {
-        let _ = self.frame_pool.RemoveFrameArrived(self.frame_event_token);
         let _ = self.session.Close();
+        let _ = self.frame_pool.RemoveFrameArrived(self.frame_event_token);
         let _ = self.frame_pool.Close();
+        self.rtv = None;
         unsafe {
             let _ = DestroyWindow(self.child_hwnd);
         }

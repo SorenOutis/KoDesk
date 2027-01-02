@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
+use crate::platform::windows::enumerator::is_window_elevated;
 use crate::platform::windows::pip_dwm::{
     spawn_dwm_pip_window_with_lifecycle, PipCommand, PipWindowHandle,
 };
@@ -31,6 +32,7 @@ pub struct PipSessionInfo {
     pub lifecycle_state: String,
     pub hidden_fallback_reason: Option<String>,
     pub input_capability: String,
+    pub is_elevated: bool,
     pub fallback_reason: Option<String>,
 }
 
@@ -178,7 +180,8 @@ impl PipSessionManager {
                 Some(lifecycle_cb),
             )?;
 
-        let input_capability = classify_input_capability(&process_name, false)
+        let is_elevated = is_window_elevated(source_hwnd);
+        let input_capability = classify_input_capability(&process_name, is_elevated)
             .as_str()
             .to_string();
         let info = PipSessionInfo {
@@ -202,6 +205,7 @@ impl PipSessionManager {
             },
             hidden_fallback_reason: None,
             input_capability,
+            is_elevated,
             fallback_reason,
         };
 

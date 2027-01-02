@@ -53,6 +53,7 @@ export interface PipSessionInfo {
   lifecycleState: string;
   hiddenFallbackReason?: string | null;
   inputCapability: string;
+  isElevated: boolean;
   fallbackReason?: string | null;
 }
 

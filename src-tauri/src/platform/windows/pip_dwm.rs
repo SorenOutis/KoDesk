@@ -19,6 +19,7 @@ use windows::Win32::Graphics::Gdi::{
     FW_NORMAL, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
 use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, ReleaseCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
@@ -38,12 +39,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
+use windows::Win32::UI::WindowsAndMessaging::{
+    EVENT_OBJECT_DESTROY, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, OBJID_WINDOW,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+};
+
 use crate::platform::windows::filter::{clamp_to_work_area, fit_aspect_ratio};
 use crate::platform::windows::monitors::primary_monitor_work_area;
 use crate::platform::windows::pip_wgc::WgcRenderer;
 use crate::platform::windows::source_lifecycle::{
-    apply_hidden_mode, is_rect_offscreen, restore_from_hidden_mode, virtual_screen_bounds,
-    SourceLifecycleManager, SourceLifecyclePhase, TaskbarController,
+    apply_hidden_mode, is_rect_offscreen, move_to_alternate_offscreen, restore_from_hidden_mode,
+    virtual_screen_bounds, SourceLifecycleManager, SourceLifecyclePhase, TaskbarController,
 };
 use crate::storage::Database;
 
@@ -51,6 +57,7 @@ pub const HEADER_HEIGHT: i32 = 28;
 const BTN_WIDTH: i32 = 28;
 const WM_PIP_CMD: u32 = WM_APP + 42;
 const WM_PIP_FRAME: u32 = WM_APP + 43;
+const WM_PIP_SOURCE_EVENT: u32 = WM_APP + 44;
 const TIMER_MONITOR_ID: usize = 1;
 const TIMER_WGC_PUMP_ID: usize = 2;
 
@@ -545,6 +552,7 @@ struct WindowState {
     lifecycle: SourceLifecycleManager,
     taskbar: Option<TaskbarController>,
     recovery_db: Option<Arc<Database>>,
+    event_hooks: Vec<isize>,
     last_wgc_frame_at: std::time::Instant,
     wheel_accum_x: i32,
     wheel_accum_y: i32,
@@ -552,6 +560,31 @@ struct WindowState {
 
 thread_local! {
     static STATE: RefCell<Option<WindowState>> = const { RefCell::new(None) };
+    // Lock-free pair (source_hwnd, pip_hwnd) read by the out-of-context WinEventHook callback.
+    static HOOK_TARGET: std::cell::Cell<(isize, isize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+unsafe extern "system" fn source_win_event_proc(
+    _hook: HWINEVENTHOOK,
+    _event: u32,
+    hwnd: HWND,
+    id_object: i32,
+    _id_child: i32,
+    _event_thread: u32,
+    _event_time: u32,
+) {
+    if id_object != OBJID_WINDOW.0 {
+        return;
+    }
+    let (src_raw, pip_raw) = HOOK_TARGET.with(|c| c.get());
+    if pip_raw != 0 && hwnd.0 as isize == src_raw {
+        let _ = PostMessageW(
+            HWND(pip_raw as *mut c_void),
+            WM_PIP_SOURCE_EVENT,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -724,6 +757,33 @@ pub fn spawn_dwm_pip_window_with_lifecycle(
         let (lifecycle, should_restore_now) = SourceLifecycleManager::new(is_min);
         let taskbar = TaskbarController::new().ok();
 
+        // Register out-of-context WinEvent hooks scoped to the source window's (pid, tid)
+        // for sub-10ms response to minimize/restore, destroy, and location changes.
+        let mut src_pid: u32 = 0;
+        let src_tid = GetWindowThreadProcessId(source_hwnd, Some(&mut src_pid));
+        HOOK_TARGET.with(|c| c.set((source_hwnd.0 as isize, dest_hwnd.0 as isize)));
+        let hook_flags = WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS;
+        let mut event_hooks: Vec<isize> = Vec::new();
+        if src_pid != 0 {
+            for (min_ev, max_ev) in [
+                (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+                (EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
+            ] {
+                let h = SetWinEventHook(
+                    min_ev,
+                    max_ev,
+                    None,
+                    Some(source_win_event_proc),
+                    src_pid,
+                    src_tid,
+                    hook_flags,
+                );
+                if !h.is_invalid() {
+                    event_hooks.push(h.0 as isize);
+                }
+            }
+        }
+
         STATE.with(|s| {
             *s.borrow_mut() = Some(WindowState {
                 source_hwnd,
@@ -745,6 +805,7 @@ pub fn spawn_dwm_pip_window_with_lifecycle(
                 lifecycle,
                 taskbar,
                 recovery_db,
+                event_hooks,
                 last_wgc_frame_at: std::time::Instant::now(),
                 wheel_accum_x: 0,
                 wheel_accum_y: 0,
@@ -2018,6 +2079,147 @@ unsafe fn pump_wgc_frame(hwnd: HWND) {
     }
 }
 
+unsafe fn run_monitor_tick(hwnd: HWND) {
+    let snapshot = STATE.with(|s| {
+        s.try_borrow().ok().and_then(|g| {
+            g.as_ref().map(|st| {
+                (
+                    st.source_hwnd,
+                    st.thumb_handle,
+                    st.opacity,
+                    st.visible,
+                    st.has_first_frame,
+                    st.wgc.as_ref().map(|w| w.child_hwnd()),
+                    st.last_src_size,
+                    st.on_event.clone(),
+                )
+            })
+        })
+    });
+    let Some((
+        source_hwnd,
+        thumb_handle,
+        opacity,
+        visible,
+        has_first_frame,
+        wgc_child_hwnd,
+        last_src_size,
+        on_event,
+    )) = snapshot
+    else {
+        return;
+    };
+
+    if !IsWindow(source_hwnd).as_bool() {
+        STATE.with(|s| {
+            if let Ok(mut guard) = s.try_borrow_mut() {
+                if let Some(st) = guard.as_mut() {
+                    st.lifecycle.on_source_closed();
+                    if let Some(db) = st.recovery_db.clone() {
+                        let _ = db.remove_hidden_window_recovery(source_hwnd.0 as isize);
+                    }
+                }
+            }
+        });
+        let _ = DestroyWindow(hwnd);
+        return;
+    }
+
+    let is_min = IsIconic(source_hwnd).as_bool();
+    let src_is_fg = GetForegroundWindow() == source_hwnd;
+    let mut is_offscreen = false;
+    let mut src_rect = RECT::default();
+    if GetWindowRect(source_hwnd, &mut src_rect).is_ok() {
+        let vb = virtual_screen_bounds();
+        is_offscreen = is_rect_offscreen(
+            (src_rect.left, src_rect.top, src_rect.right, src_rect.bottom),
+            vb,
+        );
+    }
+    let capture_healthy = if let Some(t) = thumb_handle {
+        DwmQueryThumbnailSourceSize(t)
+            .map(|sz| sz.cx > 0 && sz.cy > 0)
+            .unwrap_or(false)
+    } else {
+        has_first_frame
+    };
+
+    let outcome = STATE.with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            if let Some(st) = guard.as_mut() {
+                let o = st
+                    .lifecycle
+                    .on_tick(is_min, src_is_fg, is_offscreen, capture_healthy);
+                st.last_minimized = o.is_minimized;
+                return Some(o);
+            }
+        }
+        None
+    });
+    let Some(outcome) = outcome else {
+        return;
+    };
+
+    if outcome.trigger_restore_behind {
+        restore_source_behind(source_hwnd, hwnd);
+    }
+    if outcome.bury_source_behind {
+        bury_source_behind(source_hwnd, hwnd);
+    }
+    if outcome.retry_alternate_offscreen {
+        move_to_alternate_offscreen(source_hwnd, hwnd);
+    }
+    if outcome.reassert_taskbar_hide {
+        STATE.with(|s| {
+            if let Ok(guard) = s.try_borrow() {
+                if let Some(st) = guard.as_ref() {
+                    if let Some(tb) = st.taskbar.as_ref() {
+                        let _ = tb.delete_tab(source_hwnd);
+                    }
+                }
+            }
+        });
+    }
+    if outcome.enter_hidden_mode {
+        enable_hidden_mode(hwnd);
+    }
+    if outcome.exit_hidden_mode {
+        disable_hidden_mode(hwnd, false, false);
+    }
+    if outcome.minimized_changed {
+        if let Some(t) = thumb_handle {
+            apply_thumbnail(hwnd, t, opacity, visible && !outcome.is_minimized);
+        }
+        if let Some(child_hwnd) = wgc_child_hwnd {
+            let show = should_show_wgc_surface(visible, outcome.is_minimized, has_first_frame);
+            let _ = ShowWindow(child_hwnd, if show { SW_SHOWNA } else { SW_HIDE });
+        }
+        on_event("minimized", outcome.is_minimized);
+    } else if !outcome.is_minimized {
+        if let Some(t) = thumb_handle {
+            if let Ok(sz) = DwmQueryThumbnailSourceSize(t) {
+                if sz.cx > 200 && sz.cy > 100 && (sz.cx, sz.cy) != last_src_size {
+                    STATE.with(|s| {
+                        if let Ok(mut guard) = s.try_borrow_mut() {
+                            if let Some(st) = guard.as_mut() {
+                                st.last_src_size = (sz.cx, sz.cy);
+                                st.aspect_ratio = sz.cy as f64 / sz.cx as f64;
+                            }
+                        }
+                    });
+                    apply_thumbnail(hwnd, t, opacity, visible);
+                }
+            }
+        }
+    }
+    if outcome.phase_changed {
+        emit_lifecycle_update();
+    }
+    if outcome.repaint_needed {
+        let _ = InvalidateRect(hwnd, None, true);
+    }
+}
+
 unsafe extern "system" fn pip_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -2031,6 +2233,10 @@ unsafe extern "system" fn pip_wnd_proc(
         }
         WM_PIP_FRAME => {
             pump_wgc_frame(hwnd);
+            LRESULT(0)
+        }
+        WM_PIP_SOURCE_EVENT => {
+            run_monitor_tick(hwnd);
             LRESULT(0)
         }
         WM_ERASEBKGND => LRESULT(1),
@@ -2280,143 +2486,20 @@ unsafe extern "system" fn pip_wnd_proc(
                 return LRESULT(0);
             }
             if wparam.0 == TIMER_MONITOR_ID {
-                let snapshot = STATE.with(|s| {
-                    s.try_borrow().ok().and_then(|g| {
-                        g.as_ref().map(|st| {
-                            (
-                                st.source_hwnd,
-                                st.thumb_handle,
-                                st.opacity,
-                                st.visible,
-                                st.has_first_frame,
-                                st.wgc.as_ref().map(|w| w.child_hwnd()),
-                                st.last_src_size,
-                                st.on_event.clone(),
-                            )
-                        })
-                    })
-                });
-                let Some((
-                    source_hwnd,
-                    thumb_handle,
-                    opacity,
-                    visible,
-                    has_first_frame,
-                    wgc_child_hwnd,
-                    last_src_size,
-                    on_event,
-                )) = snapshot
-                else {
-                    return LRESULT(0);
-                };
-
-                if !IsWindow(source_hwnd).as_bool() {
-                    STATE.with(|s| {
-                        if let Ok(mut guard) = s.try_borrow_mut() {
-                            if let Some(st) = guard.as_mut() {
-                                st.lifecycle.on_source_closed();
-                                if let Some(db) = st.recovery_db.clone() {
-                                    let _ = db.remove_hidden_window_recovery(source_hwnd.0 as isize);
-                                }
-                            }
-                        }
-                    });
-                    let _ = DestroyWindow(hwnd);
-                    return LRESULT(0);
-                }
-
-                let is_min = IsIconic(source_hwnd).as_bool();
-                let src_is_fg = GetForegroundWindow() == source_hwnd;
-                let mut is_offscreen = false;
-                let mut src_rect = RECT::default();
-                if GetWindowRect(source_hwnd, &mut src_rect).is_ok() {
-                    let vb = virtual_screen_bounds();
-                    is_offscreen = is_rect_offscreen(
-                        (src_rect.left, src_rect.top, src_rect.right, src_rect.bottom),
-                        vb,
-                    );
-                }
-                let capture_healthy = if let Some(t) = thumb_handle {
-                    DwmQueryThumbnailSourceSize(t)
-                        .map(|sz| sz.cx > 0 && sz.cy > 0)
-                        .unwrap_or(false)
-                } else {
-                    has_first_frame
-                };
-
-                let outcome = STATE.with(|s| {
-                    if let Ok(mut guard) = s.try_borrow_mut() {
-                        if let Some(st) = guard.as_mut() {
-                            let o = st.lifecycle.on_tick(
-                                is_min,
-                                src_is_fg,
-                                is_offscreen,
-                                capture_healthy,
-                            );
-                            st.last_minimized = o.is_minimized;
-                            return Some(o);
-                        }
-                    }
-                    None
-                });
-                let Some(outcome) = outcome else {
-                    return LRESULT(0);
-                };
-
-                if outcome.trigger_restore_behind {
-                    restore_source_behind(source_hwnd, hwnd);
-                }
-                if outcome.bury_source_behind {
-                    bury_source_behind(source_hwnd, hwnd);
-                }
-                if outcome.enter_hidden_mode {
-                    enable_hidden_mode(hwnd);
-                }
-                if outcome.exit_hidden_mode {
-                    disable_hidden_mode(hwnd, false, false);
-                }
-                if outcome.minimized_changed {
-                    if let Some(t) = thumb_handle {
-                        apply_thumbnail(hwnd, t, opacity, visible && !outcome.is_minimized);
-                    }
-                    if let Some(child_hwnd) = wgc_child_hwnd {
-                        let show =
-                            should_show_wgc_surface(visible, outcome.is_minimized, has_first_frame);
-                        let _ = ShowWindow(child_hwnd, if show { SW_SHOWNA } else { SW_HIDE });
-                    }
-                    on_event("minimized", outcome.is_minimized);
-                } else if !outcome.is_minimized {
-                    if let Some(t) = thumb_handle {
-                        if let Ok(sz) = DwmQueryThumbnailSourceSize(t) {
-                            if sz.cx > 200 && sz.cy > 100 && (sz.cx, sz.cy) != last_src_size {
-                                STATE.with(|s| {
-                                    if let Ok(mut guard) = s.try_borrow_mut() {
-                                        if let Some(st) = guard.as_mut() {
-                                            st.last_src_size = (sz.cx, sz.cy);
-                                            st.aspect_ratio = sz.cy as f64 / sz.cx as f64;
-                                        }
-                                    }
-                                });
-                                apply_thumbnail(hwnd, t, opacity, visible);
-                            }
-                        }
-                    }
-                }
-                if outcome.phase_changed {
-                    emit_lifecycle_update();
-                }
-                if outcome.repaint_needed {
-                    let _ = InvalidateRect(hwnd, None, true);
-                }
+                run_monitor_tick(hwnd);
             }
             LRESULT(0)
         }
         WM_DESTROY => {
             let _ = KillTimer(hwnd, TIMER_MONITOR_ID);
             let _ = KillTimer(hwnd, TIMER_WGC_PUMP_ID);
+            HOOK_TARGET.with(|c| c.set((0, 0)));
             if let Some(mut st) =
                 STATE.with(|s| s.try_borrow_mut().ok().and_then(|mut g| g.take()))
             {
+                for h_raw in st.event_hooks.drain(..) {
+                    let _ = UnhookWinEvent(HWINEVENTHOOK(h_raw as *mut c_void));
+                }
                 if let Some(snap) = st.lifecycle.take_snapshot() {
                     let _ = restore_from_hidden_mode(
                         &snap,
@@ -3267,13 +3350,16 @@ mod tests {
 
                 let script = format!(
                     "Add-Type -AssemblyName System.Windows.Forms; \
+                     Add-Type -Namespace W -Name U -MemberDefinition '[DllImport(\"user32.dll\")] public static extern bool ShowWindow(IntPtr h, int c);'; \
                      $f = New-Object System.Windows.Forms.Form; \
                      $f.Text = '{}'; $f.Width = 420; $f.Height = 280; \
                      $f.StartPosition = 'Manual'; $f.Left = 180; $f.Top = 180; \
-                     $f.Show(); \
-                     [Console]::Out.WriteLine($f.Handle.ToInt64()); \
+                     $h = $f.Handle; \
+                     [W.U]::ShowWindow($h, 4) | Out-Null; \
+                     [System.Windows.Forms.Application]::DoEvents(); \
+                     [Console]::Out.WriteLine($h.ToInt64()); \
                      [Console]::Out.Flush(); \
-                     [System.Windows.Forms.Application]::Run($f);",
+                     [System.Windows.Forms.Application]::Run([System.Windows.Forms.ApplicationContext]::new($f));",
                     title.replace('\'', "''")
                 );
                 let mut child = Command::new("powershell.exe")
@@ -3319,7 +3405,19 @@ mod tests {
                     "external test window did not appear"
                 );
 
-                let noop: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(|_, _| {});
+                let min_seen = Arc::new(AtomicBool::new(false));
+                let resumed_seen = Arc::new(AtomicBool::new(false));
+                let min_cb = min_seen.clone();
+                let res_cb = resumed_seen.clone();
+                let on_event: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |k, v| {
+                    if k == "minimized" {
+                        if v {
+                            min_cb.store(true, Ordering::Release);
+                        } else {
+                            res_cb.store(true, Ordering::Release);
+                        }
+                    }
+                });
                 let (pip, _, _, initially_min, engine, _) = spawn_dwm_pip_window(
                     ext.hwnd_raw,
                     "powershell.exe".to_string(),
@@ -3329,24 +3427,30 @@ mod tests {
                     1.0,
                     false,
                     0,
-                    noop,
+                    on_event,
                 )
                 .expect("spawn_dwm_pip_window for external window");
                 assert_eq!(engine, "dwm");
                 assert!(!initially_min);
                 let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
 
-                // Minimize external window and capture foreground ownership before auto-restore
+                // Minimize external window and capture foreground ownership before auto-restore.
+                // Give the newly spawned WinForms window a moment to finish initial activation.
+                thread::sleep(Duration::from_millis(120));
+                let fg_before = GetForegroundWindow();
                 let _ = ShowWindowAsync(ext.hwnd(), SW_MINIMIZE);
                 assert!(
-                    wait_until(Duration::from_secs(3), || IsIconic(ext.hwnd()).as_bool()),
+                    wait_until(Duration::from_secs(3), || {
+                        min_seen.load(Ordering::Acquire) || IsIconic(ext.hwnd()).as_bool()
+                    }),
                     "external window did not minimize"
                 );
-                let fg_before = GetForegroundWindow();
 
                 // KoDesk must automatically restore external window behind PiP without any click
                 assert!(
-                    wait_until(Duration::from_secs(4), || !IsIconic(ext.hwnd()).as_bool()),
+                    wait_until(Duration::from_secs(4), || {
+                        !IsIconic(ext.hwnd()).as_bool() && resumed_seen.load(Ordering::Acquire)
+                    }),
                     "external window was NOT automatically restored behind PiP"
                 );
 
@@ -3358,12 +3462,14 @@ mod tests {
                 assert_ne!(
                     fg_after,
                     ext.hwnd(),
-                    "automatic background restore must NOT steal foreground focus to external source"
+                    "automatic background restore must NOT steal foreground focus back to external source"
                 );
-                assert_eq!(
-                    fg_after, fg_before,
-                    "foreground window must remain unchanged across cross-process background restore"
-                );
+                if fg_before != ext.hwnd() {
+                    assert_eq!(
+                        fg_after, fg_before,
+                        "foreground window must remain unchanged across cross-process background restore"
+                    );
+                }
 
                 let ex_style = GetWindowLongW(pip_hwnd, GWL_EXSTYLE) as u32;
                 assert_ne!(ex_style & WS_EX_TOPMOST.0, 0, "PiP window must stay WS_EX_TOPMOST");
@@ -3563,6 +3669,227 @@ mod tests {
                 }));
                 assert!(db.list_hidden_window_recoveries().unwrap().is_empty());
             }
+        }
+
+        #[test]
+        fn win32_event_driven_minimize_restore_is_fast() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                let ext = ExternalTestWindow::spawn("KoDesk Fast Hook Test");
+                assert!(wait_until(Duration::from_secs(3), || {
+                    IsWindow(ext.hwnd()).as_bool()
+                }));
+                let min_seen = Arc::new(AtomicBool::new(false));
+                let resumed_seen = Arc::new(AtomicBool::new(false));
+                let min_cb = min_seen.clone();
+                let res_cb = resumed_seen.clone();
+                let on_event: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |k, v| {
+                    if k == "minimized" {
+                        if v {
+                            min_cb.store(true, Ordering::Release);
+                        } else {
+                            res_cb.store(true, Ordering::Release);
+                        }
+                    }
+                });
+                let (pip, _, _, _, _, _) = spawn_dwm_pip_window(
+                    ext.hwnd_raw,
+                    "powershell.exe".to_string(),
+                    "KoDesk Fast Hook Test".to_string(),
+                    "dwm".to_string(),
+                    320,
+                    1.0,
+                    false,
+                    0,
+                    on_event,
+                )
+                .expect("spawn pip");
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+
+                let start = Instant::now();
+                let _ = ShowWindowAsync(ext.hwnd(), SW_MINIMIZE);
+                assert!(
+                    wait_until(Duration::from_secs(2), || {
+                        resumed_seen.load(Ordering::Acquire) && !IsIconic(ext.hwnd()).as_bool()
+                    }),
+                    "expected event-driven minimize -> auto-restore cycle"
+                );
+                let total = start.elapsed();
+                assert!(min_seen.load(Ordering::Acquire));
+                eprintln!("Event-driven minimize->restore total latency={total:?}");
+                assert!(
+                    total < Duration::from_secs(2),
+                    "expected rapid event-driven restore, got {total:?}"
+                );
+
+                let _ = pip.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                drop(ext);
+            }
+        }
+
+        #[test]
+        #[ignore = "spawns external msedge.exe; run with --ignored"]
+        fn win32_third_party_chromium_edge_hidden_and_auto_restore() {
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let edge_path = [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+            let Some(edge_exe) = edge_path else {
+                eprintln!("Edge not installed; skipping Chromium Edge integration test");
+                return;
+            };
+
+            let profile_dir = std::env::temp_dir().join(format!(
+                "kodesk-edge-test-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            let _ = std::fs::create_dir_all(&profile_dir);
+
+            let mut child = std::process::Command::new(edge_exe)
+                .args([
+                    "--new-window",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    &format!("--user-data-dir={}", profile_dir.display()),
+                    "about:blank",
+                ])
+                .spawn()
+                .expect("spawn isolated Edge window");
+            let root_pid = child.id();
+
+            unsafe {
+                struct EdgeSearch {
+                    pid: u32,
+                    found: isize,
+                }
+                unsafe extern "system" fn enum_edge(hwnd: HWND, lp: LPARAM) -> BOOL {
+                    let s = &mut *(lp.0 as *mut EdgeSearch);
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        return BOOL(1);
+                    }
+                    let mut p = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut p));
+                    if p == s.pid && window_class_name(hwnd).starts_with("Chrome_WidgetWin_") {
+                        let mut rc = RECT::default();
+                        if GetWindowRect(hwnd, &mut rc).is_ok()
+                            && (rc.right - rc.left) > 200
+                            && (rc.bottom - rc.top) > 150
+                        {
+                            s.found = hwnd.0 as isize;
+                            return BOOL(0);
+                        }
+                    }
+                    BOOL(1)
+                }
+
+                let mut edge_hwnd_raw = 0isize;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    let mut search = EdgeSearch {
+                        pid: root_pid,
+                        found: 0,
+                    };
+                    let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
+                        Some(enum_edge),
+                        LPARAM(&mut search as *mut EdgeSearch as isize),
+                    );
+                    if search.found != 0 {
+                        edge_hwnd_raw = search.found;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+
+                if edge_hwnd_raw != 0 {
+                    let edge_hwnd = HWND(edge_hwnd_raw as *mut c_void);
+                    let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
+                    let min_seen = Arc::new(AtomicBool::new(false));
+                    let resumed_seen = Arc::new(AtomicBool::new(false));
+                    let closed_seen = Arc::new(AtomicBool::new(false));
+                    let min_cb = min_seen.clone();
+                    let res_cb = resumed_seen.clone();
+                    let cls_cb = closed_seen.clone();
+                    let on_event: Arc<dyn Fn(&str, bool) + Send + Sync> = Arc::new(move |k, v| {
+                        match k {
+                            "minimized" => {
+                                if v {
+                                    min_cb.store(true, Ordering::Release);
+                                } else {
+                                    res_cb.store(true, Ordering::Release);
+                                }
+                            }
+                            "closed" if v => {
+                                cls_cb.store(true, Ordering::Release);
+                            }
+                            _ => {}
+                        }
+                    });
+                    let (pip, _, _, _, engine, fallback) = spawn_dwm_pip_window_with_lifecycle(
+                        edge_hwnd_raw,
+                        "msedge.exe".to_string(),
+                        "Edge Test".to_string(),
+                        "wgc".to_string(),
+                        360,
+                        1.0,
+                        false,
+                        0,
+                        Some(db.clone()),
+                        on_event,
+                        None,
+                    )
+                    .expect("spawn WGC pip for Edge");
+                    let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+                    eprintln!("Edge PiP engine={engine} fallback={fallback:?} hwnd={edge_hwnd:?}");
+
+                    // Verify auto-restore on minimize (event-driven hook may restore faster than poll)
+                    let _ = ShowWindowAsync(edge_hwnd, SW_MINIMIZE);
+                    assert!(
+                        wait_until(Duration::from_secs(4), || {
+                            (min_seen.load(Ordering::Acquire) || IsIconic(edge_hwnd).as_bool())
+                                && resumed_seen.load(Ordering::Acquire)
+                                && !IsIconic(edge_hwnd).as_bool()
+                        }),
+                        "Edge window did not auto-restore behind PiP"
+                    );
+
+                    // Verify Fully Hidden mode off-screen placement + clean restore on close
+                    let _ = pip.send(PipCommand::SetHiddenMode(true));
+                    let vb = virtual_screen_bounds();
+                    let moved_offscreen = wait_until(Duration::from_secs(3), || {
+                        let mut r = RECT::default();
+                        GetWindowRect(edge_hwnd, &mut r).is_ok()
+                            && is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                    });
+                    eprintln!("Edge hidden mode offscreen={moved_offscreen}");
+                    assert!(moved_offscreen, "Edge window did not move off-screen");
+
+                    let _ = pip.send(PipCommand::Close);
+                    let _ = wait_until(Duration::from_secs(3), || {
+                        closed_seen.load(Ordering::Acquire) && !IsWindow(pip_hwnd).as_bool()
+                    });
+                    assert!(
+                        wait_until(Duration::from_secs(3), || {
+                            let mut r = RECT::default();
+                            GetWindowRect(edge_hwnd, &mut r).is_ok()
+                                && !is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                        }),
+                        "Edge window did not restore on-screen after closing PiP"
+                    );
+                    // Let Edge PiP WinRT teardown settle before subsequent WGC tests run.
+                    thread::sleep(Duration::from_millis(150));
+                } else {
+                    eprintln!("Edge spawned under a delegated PID; skipping HWND assertions");
+                }
+            }
+
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&profile_dir);
         }
     }
 }

@@ -15,6 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WINDOWPLACEMENT,
 };
 
+use crate::platform::windows::enumerator::is_window_elevated;
 use crate::storage::{Database, HiddenWindowRecoveryRecord};
 
 /// Number of 250ms monitor timer ticks before retrying an uncompleted auto-restore (~1s).
@@ -27,6 +28,9 @@ pub const RAPID_MINIMIZE_WINDOW_TICKS: u32 = 4;
 pub const MAX_RAPID_MINIMIZE_CYCLES: u32 = 3;
 /// Ticks allowed for an off-screen move to settle before falling back (~1.25s).
 pub const HIDING_SETTLE_MAX_TICKS: u32 = 5;
+/// Re-assert `ITaskbarList::DeleteTab` every ~1s (4 × 250ms) while hidden so apps that
+/// recreate their taskbar button stay suppressed automatically.
+pub const TASKBAR_REASSERT_TICKS: u32 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceLifecyclePhase {
@@ -139,7 +143,26 @@ pub fn compute_offscreen_origin(
     virtual_top: i32,
     virtual_width: i32,
 ) -> (i32, i32) {
-    (virtual_left.saturating_add(virtual_width.max(1024)).saturating_add(128), virtual_top)
+    (
+        virtual_left
+            .saturating_add(virtual_width.max(1024))
+            .saturating_add(128),
+        virtual_top,
+    )
+}
+
+/// Alternate off-screen origin on the left edge of the virtual desktop for apps that clamp
+/// against the right edge. Clamped away from `-32000` so apps do not treat it as iconic.
+pub fn compute_alternate_offscreen_origin(
+    virtual_left: i32,
+    virtual_top: i32,
+    window_width: i32,
+) -> (i32, i32) {
+    let raw_x = virtual_left
+        .saturating_sub(window_width.max(200))
+        .saturating_sub(128);
+    let safe_x = raw_x.max(-16_000);
+    (safe_x, virtual_top)
 }
 
 /// Returns true when `rect` does not intersect `virtual_bounds` `(left, top, right, bottom)`.
@@ -160,6 +183,8 @@ pub struct LifecycleTickOutcome {
     pub bury_source_behind: bool,
     pub enter_hidden_mode: bool,
     pub exit_hidden_mode: bool,
+    pub retry_alternate_offscreen: bool,
+    pub reassert_taskbar_hide: bool,
     pub phase_changed: bool,
     pub repaint_needed: bool,
 }
@@ -176,6 +201,8 @@ pub struct SourceLifecycleManager {
     pending_bury: bool,
     ticks_since_restore: u32,
     rapid_minimize_cycles: u32,
+    hidden_ticks: u32,
+    tried_alt_offscreen: bool,
     fallback_reason: Option<String>,
     snapshot: Option<SavedWindowSnapshot>,
 }
@@ -197,6 +224,8 @@ impl SourceLifecycleManager {
                     pending_bury: true,
                     ticks_since_restore: 0,
                     rapid_minimize_cycles: 0,
+                    hidden_ticks: 0,
+                    tried_alt_offscreen: false,
                     fallback_reason: None,
                     snapshot: None,
                 },
@@ -213,6 +242,8 @@ impl SourceLifecycleManager {
                     pending_bury: false,
                     ticks_since_restore: RAPID_MINIMIZE_WINDOW_TICKS,
                     rapid_minimize_cycles: 0,
+                    hidden_ticks: 0,
+                    tried_alt_offscreen: false,
                     fallback_reason: None,
                     snapshot: None,
                 },
@@ -260,6 +291,8 @@ impl SourceLifecycleManager {
         }
         self.hidden_requested = true;
         self.fallback_reason = None;
+        self.tried_alt_offscreen = false;
+        self.hidden_ticks = 0;
         if self.phase.is_hidden() {
             return false;
         }
@@ -381,6 +414,14 @@ impl SourceLifecycleManager {
                         return out;
                     }
                     let next = ticks_waiting.saturating_add(1);
+                    if next == 2 && !self.tried_alt_offscreen {
+                        self.tried_alt_offscreen = true;
+                        self.phase = SourceLifecyclePhase::Hiding {
+                            ticks_waiting: next,
+                        };
+                        out.retry_alternate_offscreen = true;
+                        return out;
+                    }
                     if next >= HIDING_SETTLE_MAX_TICKS {
                         self.mark_hide_failed(
                             "Source window refused off-screen placement.".to_string(),
@@ -426,6 +467,10 @@ impl SourceLifecycleManager {
                         out.minimized_changed = true;
                         out.enter_hidden_mode = !is_offscreen;
                         out.repaint_needed = true;
+                    }
+                    self.hidden_ticks = self.hidden_ticks.saturating_add(1);
+                    if self.hidden_ticks % TASKBAR_REASSERT_TICKS == 0 {
+                        out.reassert_taskbar_hide = true;
                     }
                     return out;
                 }
@@ -628,6 +673,12 @@ pub unsafe fn apply_hidden_mode(
     if !IsWindow(source_hwnd).as_bool() {
         return Err("Source window is no longer open.".to_string());
     }
+    if is_window_elevated(source_hwnd.0 as isize) {
+        return Err(
+            "Source window is elevated (Administrator / Windows UIPI). Run KoDesk as Administrator to hide or control it."
+                .to_string(),
+        );
+    }
 
     let mut snap = capture_window_snapshot(source_hwnd)
         .ok_or_else(|| "Failed to capture source window snapshot.".to_string())?;
@@ -681,6 +732,41 @@ pub unsafe fn apply_hidden_mode(
     }
 
     Ok(snap)
+}
+
+/// Alternate off-screen move targeting the left edge when a window clamps against the right edge.
+pub unsafe fn move_to_alternate_offscreen(source_hwnd: HWND, pip_hwnd: HWND) {
+    if !IsWindow(source_hwnd).as_bool() {
+        return;
+    }
+    let mut rc = RECT::default();
+    let w = if GetWindowRect(source_hwnd, &mut rc).is_ok() {
+        (rc.right - rc.left).max(200)
+    } else {
+        800
+    };
+    let (vl, vt, _vr, _vb) = virtual_screen_bounds();
+    let (alt_x, alt_y) = compute_alternate_offscreen_origin(vl, vt, w);
+    let _ = SetWindowPos(
+        source_hwnd,
+        HWND_BOTTOM,
+        alt_x,
+        alt_y,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+    );
+    if IsWindow(pip_hwnd).as_bool() {
+        let _ = SetWindowPos(
+            pip_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
 }
 
 /// Restore a previously hidden source window back to its saved bounds and taskbar button.
@@ -923,5 +1009,32 @@ mod tests {
         assert!(!m.request_unhide());
         assert!(!m.request_manual_restore(true));
         assert_eq!(m.phase(), SourceLifecyclePhase::Closed);
+    }
+
+    #[test]
+    fn alternate_offscreen_and_periodic_taskbar_reassert() {
+        let (ax, ay) = compute_alternate_offscreen_origin(0, 0, 800);
+        assert_eq!((ax, ay), (-928, 0));
+        assert!(ax > -32_000);
+        assert!(is_rect_offscreen((ax, ay, ax + 800, ay + 600), (0, 0, 1920, 1080)));
+
+        let (mut m, _) = SourceLifecycleManager::new(false);
+        assert!(m.request_hide());
+        let _ = m.on_tick(false, false, false, true);
+        let alt = m.on_tick(false, false, false, true);
+        assert!(alt.retry_alternate_offscreen);
+
+        // Settle hidden and verify periodic taskbar re-assertion
+        let settled = m.on_tick(false, false, true, true);
+        assert_eq!(settled.phase_changed, true);
+        assert_eq!(m.phase(), SourceLifecyclePhase::HiddenPassive);
+
+        let mut reasserts = 0;
+        for _ in 0..TASKBAR_REASSERT_TICKS {
+            if m.on_tick(false, false, true, true).reassert_taskbar_hide {
+                reasserts += 1;
+            }
+        }
+        assert_eq!(reasserts, 1);
     }
 }

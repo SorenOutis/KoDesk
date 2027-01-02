@@ -200,7 +200,16 @@ async function stopAll() {
         <div v-for="s in store.pipSessions" :key="s.id" class="card p-3.5">
           <div class="flex items-start justify-between gap-2">
             <div class="min-w-0">
-              <div class="truncate text-sm font-medium">{{ s.title }}</div>
+              <div class="flex items-center gap-1.5">
+                <span class="truncate text-sm font-medium">{{ s.title }}</span>
+                <span
+                  v-if="s.isElevated"
+                  class="badge badge-danger"
+                  title="Elevated window (UIPI) — run KoDesk as Administrator to hide or inject input"
+                >
+                  Elevated (UIPI)
+                </span>
+              </div>
               <div class="text-xs" style="color: var(--text-muted)">
                 {{ s.processName }} · {{ s.engine.toUpperCase() }} · {{ s.width }}×{{ s.height }} · {{ Math.round(s.opacity * 100) }}%
               </div>
@@ -250,6 +259,12 @@ async function stopAll() {
             <button
               class="btn px-2 py-1 text-xs"
               :class="s.hiddenMode ? 'btn-primary' : ''"
+              :disabled="s.isElevated && !s.hiddenMode"
+              :title="
+                s.isElevated && !s.hiddenMode
+                  ? 'Elevated window (UIPI) — run KoDesk as Administrator to hide'
+                  : 'Hide source window off-screen and remove its taskbar button'
+              "
               @click="toggleHiddenMode(s)"
             >
               <span>{{ s.hiddenMode ? 'Source Hidden' : 'Hide Source' }}</span>
