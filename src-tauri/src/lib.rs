@@ -11,7 +11,7 @@ pub mod widgets;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
-use tauri::{Manager, WindowEvent};
+use tauri::{Manager, RunEvent, WindowEvent};
 
 use crate::capture::PipSessionManager;
 use crate::shortcuts::ShortcutManager;
@@ -40,6 +40,9 @@ pub fn run() {
             let db_path = app_data.join("kodesk.sqlite3");
             let db = Arc::new(Database::open(&db_path).expect("failed to initialize SQLite database"));
 
+            // Crash-recovery: restore any third-party windows left hidden if a previous session aborted.
+            crate::platform::windows::source_lifecycle::recover_stranded_hidden_windows(&db);
+
             let shortcuts = ShortcutManager::new();
             let initial_accel = db
                 .list_shortcuts()
@@ -54,7 +57,7 @@ pub fn run() {
 
             let state = AppState {
                 db: db.clone(),
-                pip: PipSessionManager::new(),
+                pip: PipSessionManager::new(Some(db.clone())),
                 shortcuts,
                 widgets: WidgetManager::new(),
                 metrics: MetricsCollector::new(),
@@ -108,6 +111,7 @@ pub fn run() {
             commands::update_pip_session,
             commands::focus_pip_source,
             commands::restore_pip_behind,
+            commands::set_pip_hidden_mode,
             commands::focus_window,
             commands::relaunch_browser_pip_ready,
             commands::stop_pip,
@@ -137,6 +141,11 @@ pub fn run() {
             commands::snapshot_workspace,
             commands::switch_workspace,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running KoDesk");
+        .build(tauri::generate_context!())
+        .expect("error while building KoDesk")
+        .run(|app_handle, event| {
+            if let RunEvent::Exit = event {
+                app_handle.state::<AppState>().pip.stop_all(None);
+            }
+        });
 }

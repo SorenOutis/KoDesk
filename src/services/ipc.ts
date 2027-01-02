@@ -62,6 +62,8 @@ export const ipc = {
   }) => call<PipSessionInfo>('update_pip_session', args),
   focusPipSource: (id: string) => call<void>('focus_pip_source', { id }),
   restorePipBehind: (id: string) => call<void>('restore_pip_behind', { id }),
+  setPipHiddenMode: (id: string, hidden: boolean) =>
+    call<PipSessionInfo>('set_pip_hidden_mode', { id, hidden }),
   focusWindow: (hwnd: number) => call<void>('focus_window', { hwnd }),
   relaunchBrowserPipReady: (processName: string) =>
     call<string>('relaunch_browser_pip_ready', { processName }),

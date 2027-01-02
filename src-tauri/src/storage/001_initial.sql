@@ -80,3 +80,17 @@ CREATE TABLE IF NOT EXISTS recent_targets (
     title_hint TEXT NOT NULL,
     last_used_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS hidden_window_recovery (
+    hwnd INTEGER PRIMARY KEY,
+    pid INTEGER NOT NULL,
+    orig_x INTEGER NOT NULL,
+    orig_y INTEGER NOT NULL,
+    orig_w INTEGER NOT NULL,
+    orig_h INTEGER NOT NULL,
+    was_maximized INTEGER NOT NULL DEFAULT 0,
+    was_minimized INTEGER NOT NULL DEFAULT 0,
+    orig_ex_style INTEGER NOT NULL DEFAULT 0,
+    used_layered INTEGER NOT NULL DEFAULT 0,
+    saved_at TEXT NOT NULL
+);

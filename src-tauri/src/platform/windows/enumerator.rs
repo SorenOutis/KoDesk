@@ -208,3 +208,20 @@ unsafe fn inspect_process(pid: u32) -> (String, bool) {
     let _ = CloseHandle(handle);
     (process_name, is_elevated)
 }
+
+/// Returns true if the process owning `hwnd_raw` is elevated (Administrator / UIPI).
+pub fn is_window_elevated(hwnd_raw: isize) -> bool {
+    unsafe {
+        let hwnd = HWND(hwnd_raw as *mut c_void);
+        if !IsWindow(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == 0 {
+            return false;
+        }
+        let (_, elevated) = inspect_process(pid);
+        elevated
+    }
+}

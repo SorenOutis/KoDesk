@@ -124,6 +124,16 @@ pub fn restore_pip_behind(state: State<'_, AppState>, id: String) -> Result<(), 
 }
 
 #[tauri::command]
+pub fn set_pip_hidden_mode(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+    hidden: bool,
+) -> Result<PipSessionInfo, String> {
+    state.pip.set_hidden_mode(&app, &id, hidden)
+}
+
+#[tauri::command]
 pub fn focus_window(hwnd: isize) -> Result<(), String> {
     Win32WindowEnumerator.focus_window(hwnd)
 }
