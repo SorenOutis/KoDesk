@@ -40,6 +40,7 @@ const windows = ref<WindowInfo[]>([]);
 const workspaces = ref<WorkspaceRecord[]>([]);
 const searchQuery = ref('');
 const errorText = ref<string | null>(null);
+const creatingWidget = ref(false);
 let unlistenShown: UnlistenFn | null = null;
 
 const rootItems = [
@@ -234,9 +235,11 @@ async function launchPip(w: WindowInfo) {
 }
 
 async function quickAddWidget(widgetId: string) {
+  if (creatingWidget.value) return;
   const def = WIDGET_DEFINITIONS.find((d) => d.id === widgetId);
   if (!def) return;
   errorText.value = null;
+  creatingWidget.value = true;
   try {
     if (isTauriRuntime()) {
       await ipc.createWidgetInstance({
@@ -250,6 +253,8 @@ async function quickAddWidget(widgetId: string) {
     await dismiss();
   } catch (err) {
     errorText.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    creatingWidget.value = false;
   }
 }
 
@@ -479,6 +484,7 @@ onUnmounted(() => {
                 :key="d.id"
                 type="button"
                 class="hig-card-btn"
+                :disabled="creatingWidget"
                 :style="{ animationDelay: `${idx * 22}ms` }"
                 @click.stop="quickAddWidget(d.id)"
               >
