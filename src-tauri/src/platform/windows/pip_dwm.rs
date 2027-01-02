@@ -20,7 +20,9 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
-use windows::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, ReleaseCapture, VK_ESCAPE};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetKeyState, IsWindowEnabled, ReleaseCapture, VK_CONTROL, VK_ESCAPE, VK_MENU,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumChildWindows, GetClassNameW, GetClientRect, GetCursorPos,
@@ -1505,6 +1507,47 @@ unsafe fn forward_wheel_to_source(pip_hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyForwardAction {
+    /// Forward WM_KEYDOWN / WM_KEYUP and let the target app's TranslateMessage
+    /// generate any WM_CHAR (used for shortcuts, Space, Enter, Backspace, Tab,
+    /// navigation, function keys, and modifiers).
+    ForwardKeyDownUp,
+    /// Forward WM_CHAR only; skip WM_KEYDOWN / WM_KEYUP so the target app's
+    /// TranslateMessage does not generate a duplicate WM_CHAR.
+    ForwardCharOnly,
+}
+
+/// Decides whether a keystroke should be forwarded as WM_KEYDOWN/WM_KEYUP or
+/// solely as WM_CHAR. Forwarding both causes every printable character to be
+/// typed twice because both KoDesk's PiP message loop and the target window's
+/// message loop call TranslateMessage.
+fn classify_key_forwarding(vk: u16, ctrl_down: bool, alt_down: bool) -> KeyForwardAction {
+    // Ctrl-only or Alt-only combinations are shortcuts/accelerators, not plain text.
+    // AltGr reports both Ctrl and Alt down simultaneously, so treat that as text.
+    if ctrl_down ^ alt_down {
+        return KeyForwardAction::ForwardKeyDownUp;
+    }
+
+    match vk {
+        0x30..=0x39 // '0'..'9'
+        | 0x41..=0x5A // 'A'..'Z'
+        | 0x60..=0x6F // VK_NUMPAD0..=VK_DIVIDE
+        | 0xBA..=0xC0 // VK_OEM_1..=VK_OEM_3
+        | 0xDB..=0xDF // VK_OEM_4..=VK_OEM_8
+        | 0xE2 // VK_OEM_102
+        | 0xE7 => KeyForwardAction::ForwardCharOnly, // VK_PACKET
+        _ => KeyForwardAction::ForwardKeyDownUp,
+    }
+}
+
+/// Returns true for WM_CHAR values that should be forwarded to the target window.
+/// Control characters (< 0x20), Space (0x20), and DEL/Ctrl+Backspace (0x7F) are
+/// already produced on the target side from the forwarded WM_KEYDOWN event.
+fn should_forward_wm_char(ch: u32) -> bool {
+    ch > 0x20 && ch != 0x7F
+}
+
 unsafe fn forward_key_to_source(msg: u32, wparam: WPARAM, lparam: LPARAM) {
     let Some(src) = STATE.with(|s| {
         s.try_borrow()
@@ -2517,11 +2560,17 @@ unsafe extern "system" fn pip_wnd_proc(
                     let _ = DestroyWindow(hwnd);
                 }
             } else if interactive {
-                forward_key_to_source(WM_KEYDOWN, wparam, lparam);
+                let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                if classify_key_forwarding(wparam.0 as u16, ctrl_down, alt_down)
+                    == KeyForwardAction::ForwardKeyDownUp
+                {
+                    forward_key_to_source(WM_KEYDOWN, wparam, lparam);
+                }
             }
             LRESULT(0)
         }
-        WM_KEYUP | WM_CHAR => {
+        WM_KEYUP => {
             let interactive = STATE.with(|s| {
                 s.try_borrow()
                     .ok()
@@ -2529,7 +2578,25 @@ unsafe extern "system" fn pip_wnd_proc(
                     .unwrap_or(false)
             });
             if interactive {
-                forward_key_to_source(msg, wparam, lparam);
+                let ctrl_down = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+                let alt_down = (GetKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
+                if classify_key_forwarding(wparam.0 as u16, ctrl_down, alt_down)
+                    == KeyForwardAction::ForwardKeyDownUp
+                {
+                    forward_key_to_source(WM_KEYUP, wparam, lparam);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            let interactive = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.interactive))
+                    .unwrap_or(false)
+            });
+            if interactive && should_forward_wm_char(wparam.0 as u32) {
+                forward_key_to_source(WM_CHAR, wparam, lparam);
             }
             LRESULT(0)
         }
@@ -4106,6 +4173,159 @@ mod tests {
                 );
                 assert!(db.list_hidden_window_recoveries().unwrap().is_empty());
                 drop(ext);
+            }
+        }
+
+        #[test]
+        fn classify_key_forwarding_routes_printable_to_char_and_control_to_keydown_up() {
+            // Printable keys without Ctrl/Alt-only modifier -> ForwardCharOnly
+            assert_eq!(classify_key_forwarding(b'A' as u16, false, false), KeyForwardAction::ForwardCharOnly);
+            assert_eq!(classify_key_forwarding(b'Z' as u16, false, false), KeyForwardAction::ForwardCharOnly);
+            assert_eq!(classify_key_forwarding(b'0' as u16, false, false), KeyForwardAction::ForwardCharOnly);
+            assert_eq!(classify_key_forwarding(b'9' as u16, false, false), KeyForwardAction::ForwardCharOnly);
+            assert_eq!(classify_key_forwarding(0x60, false, false), KeyForwardAction::ForwardCharOnly); // VK_NUMPAD0
+            assert_eq!(classify_key_forwarding(0x6F, false, false), KeyForwardAction::ForwardCharOnly); // VK_DIVIDE
+            assert_eq!(classify_key_forwarding(0xBA, false, false), KeyForwardAction::ForwardCharOnly); // VK_OEM_1
+            assert_eq!(classify_key_forwarding(0xC0, false, false), KeyForwardAction::ForwardCharOnly); // VK_OEM_3
+            assert_eq!(classify_key_forwarding(0xDB, false, false), KeyForwardAction::ForwardCharOnly); // VK_OEM_4
+            assert_eq!(classify_key_forwarding(0xDF, false, false), KeyForwardAction::ForwardCharOnly); // VK_OEM_8
+            assert_eq!(classify_key_forwarding(0xE2, false, false), KeyForwardAction::ForwardCharOnly); // VK_OEM_102
+            assert_eq!(classify_key_forwarding(0xE7, false, false), KeyForwardAction::ForwardCharOnly); // VK_PACKET
+
+            // Ctrl-only / Alt-only shortcuts -> ForwardKeyDownUp
+            assert_eq!(classify_key_forwarding(b'C' as u16, true, false), KeyForwardAction::ForwardKeyDownUp);
+            assert_eq!(classify_key_forwarding(b'A' as u16, true, false), KeyForwardAction::ForwardKeyDownUp);
+            assert_eq!(classify_key_forwarding(b'V' as u16, true, false), KeyForwardAction::ForwardKeyDownUp);
+            assert_eq!(classify_key_forwarding(b'F' as u16, false, true), KeyForwardAction::ForwardKeyDownUp);
+
+            // AltGr (both Ctrl and Alt down) -> ForwardCharOnly
+            assert_eq!(classify_key_forwarding(b'E' as u16, true, true), KeyForwardAction::ForwardCharOnly);
+            assert_eq!(classify_key_forwarding(b'2' as u16, true, true), KeyForwardAction::ForwardCharOnly);
+
+            // Space, Enter, Backspace, Tab, arrows, Delete, F5, modifiers -> ForwardKeyDownUp
+            for vk in [0x20u16, 0x0D, 0x08, 0x09, 0x25, 0x26, 0x27, 0x28, 0x2E, 0x74, 0x10] {
+                assert_eq!(
+                    classify_key_forwarding(vk, false, false),
+                    KeyForwardAction::ForwardKeyDownUp,
+                    "expected vk=0x{:X} to use ForwardKeyDownUp",
+                    vk
+                );
+            }
+
+            // should_forward_wm_char
+            assert!(should_forward_wm_char('a' as u32));
+            assert!(should_forward_wm_char('A' as u32));
+            assert!(should_forward_wm_char('!' as u32));
+            assert!(should_forward_wm_char('é' as u32));
+            assert!(should_forward_wm_char('中' as u32));
+
+            assert!(!should_forward_wm_char(0));
+            assert!(!should_forward_wm_char('\x08' as u32));
+            assert!(!should_forward_wm_char('\t' as u32));
+            assert!(!should_forward_wm_char('\r' as u32));
+            assert!(!should_forward_wm_char(0x1B));
+            assert!(!should_forward_wm_char(' ' as u32));
+            assert!(!should_forward_wm_char(0x7F));
+        }
+
+        #[test]
+        fn win32_keyboard_forwarding_does_not_double_characters() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                ES_MULTILINE, WM_GETTEXT, WS_OVERLAPPEDWINDOW,
+            };
+
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (ready_tx, ready_rx) = mpsc::channel::<isize>();
+            let edit_thread = thread::spawn(move || unsafe {
+                let hinst = GetModuleHandleW(None).unwrap();
+                let hwnd = CreateWindowExW(
+                    Default::default(),
+                    w!("EDIT"),
+                    w!(""),
+                    WS_OVERLAPPEDWINDOW | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_MULTILINE as u32),
+                    100,
+                    100,
+                    320,
+                    200,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .expect("create EDIT window");
+                let _ = ready_tx.send(hwnd.0 as isize);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_CLOSE {
+                        let _ = DestroyWindow(hwnd);
+                        break;
+                    }
+                }
+            });
+
+            unsafe {
+                let edit_hwnd = HWND(ready_rx.recv().expect("edit hwnd") as *mut c_void);
+                let _ = ShowWindow(edit_hwnd, SW_SHOWNA);
+
+                let (pip, _, _, _, _, _) = spawn_dwm_pip_window_with_lifecycle(
+                    edit_hwnd.0 as isize,
+                    "test.exe".to_string(),
+                    "KeyboardTest".to_string(),
+                    "dwm".to_string(),
+                    360,
+                    1.0,
+                    false,
+                    0,
+                    false,
+                    None,
+                    Arc::new(|_, _| {}),
+                    None,
+                )
+                .expect("spawn pip for edit");
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+
+                pip.send(PipCommand::SetInteractive(true)).expect("enable interactive");
+                thread::sleep(Duration::from_millis(100));
+
+                // Post realistic WM_KEYDOWN + WM_KEYUP pairs (pip's TranslateMessage generates WM_CHAR)
+                let post_vk = |vk: u16| {
+                    let _ = PostMessageW(pip_hwnd, WM_KEYDOWN, WPARAM(vk as usize), LPARAM(0));
+                    let _ = PostMessageW(pip_hwnd, WM_KEYUP, WPARAM(vk as usize), LPARAM(0xC000_0001u32 as isize));
+                    thread::sleep(Duration::from_millis(10));
+                };
+
+                for vk in [b'H', b'E', b'L', b'L', b'O'] {
+                    post_vk(vk as u16);
+                }
+                post_vk(0x20); // VK_SPACE
+                for vk in [b'W', b'O', b'R', b'L', b'D'] {
+                    post_vk(vk as u16);
+                }
+                post_vk(0x08); // VK_BACK (removes 'd')
+                // Shifted / Unicode chars delivered via WM_CHAR directly
+                let _ = PostMessageW(pip_hwnd, WM_CHAR, WPARAM('!' as usize), LPARAM(0));
+                thread::sleep(Duration::from_millis(10));
+                let _ = PostMessageW(pip_hwnd, WM_CHAR, WPARAM('A' as usize), LPARAM(0));
+
+                thread::sleep(Duration::from_millis(250));
+
+                let mut buf = vec![0u16; 128];
+                let len = SendMessageW(
+                    edit_hwnd,
+                    WM_GETTEXT,
+                    WPARAM(buf.len()),
+                    LPARAM(buf.as_mut_ptr() as isize),
+                )
+                .0 as usize;
+                let text = String::from_utf16_lossy(&buf[..len]);
+                assert_eq!(text, "hello worl!A", "typed characters were doubled or dropped: {text:?}");
+
+                let _ = pip.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                let _ = PostMessageW(edit_hwnd, windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, WPARAM(0), LPARAM(0));
+                let _ = edit_thread.join();
             }
         }
     }
