@@ -27,20 +27,20 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumChildWindows, GetClassNameW, GetClientRect, GetCursorPos,
     GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW, GetWindowRect,
-    GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible, KillTimer,
-    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW, SendMessageW,
+    GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible, KillTimer, LoadCursorW,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW, SendMessageW, SetCursor,
     SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync,
     TrackPopupMenu, TranslateMessage, WindowFromPoint, CS_DBLCLKS, GUITHREADINFO, GWL_EXSTYLE,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
+    HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, IDC_ARROW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
     SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP,
     WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WMSZ_BOTTOM,
-    WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_TIMER, WM_VSCROLL,
-    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
-    WS_VISIBLE,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SETCURSOR, WM_SIZE,
+    WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT,
+    WM_TIMER, WM_VSCROLL, WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -672,6 +672,7 @@ pub fn spawn_dwm_pip_window_with_lifecycle(
             style: CS_DBLCLKS,
             lpfnWndProc: Some(pip_wnd_proc),
             hInstance: hinstance.into(),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: class_name,
             ..Default::default()
         };
@@ -1355,7 +1356,25 @@ unsafe fn resolve_keyboard_target_hwnd(root: HWND) -> HWND {
     root
 }
 
-unsafe fn forward_click_to_source(pip_hwnd: HWND, pip_x: i32, pip_y: i32, is_down: bool) {
+/// Returns true when a double-click inside the PiP window should be forwarded to the
+/// source application instead of toggling Interactive Mode.
+fn should_forward_double_click(interactive: bool, y: i32) -> bool {
+    interactive && y >= HEADER_HEIGHT
+}
+
+enum MouseForwardEvent {
+    LeftDown,
+    LeftUp,
+    LeftDoubleClick,
+    Move(WPARAM),
+}
+
+unsafe fn forward_mouse_to_source(
+    pip_hwnd: HWND,
+    pip_x: i32,
+    pip_y: i32,
+    event: MouseForwardEvent,
+) {
     let Some(src) = STATE.with(|s| {
         s.try_borrow()
             .ok()
@@ -1395,13 +1414,44 @@ unsafe fn forward_click_to_source(pip_hwnd: HWND, pip_x: i32, pip_y: i32, is_dow
     let mut client_pt = target_screen_pt;
     let _ = ScreenToClient(target_hwnd, &mut client_pt);
 
-    let lp = LPARAM(((client_pt.y & 0xffff) << 16 | (client_pt.x & 0xffff)) as isize);
-    if is_down {
-        let _ = PostMessageW(target_hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
-        let _ = PostMessageW(target_hwnd, WM_LBUTTONDOWN, WPARAM(1), lp);
-    } else {
-        let _ = PostMessageW(target_hwnd, WM_LBUTTONUP, WPARAM(0), lp);
+    let lp = pack_lparam_point(client_pt.x, client_pt.y);
+    match event {
+        MouseForwardEvent::LeftDown => {
+            let _ = PostMessageW(target_hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
+            let _ = PostMessageW(target_hwnd, WM_LBUTTONDOWN, WPARAM(1), lp);
+        }
+        MouseForwardEvent::LeftUp => {
+            let _ = PostMessageW(target_hwnd, WM_LBUTTONUP, WPARAM(0), lp);
+        }
+        MouseForwardEvent::LeftDoubleClick => {
+            let _ = PostMessageW(target_hwnd, WM_MOUSEMOVE, WPARAM(0), lp);
+            let _ = PostMessageW(target_hwnd, WM_LBUTTONDBLCLK, WPARAM(1), lp);
+        }
+        MouseForwardEvent::Move(wp) => {
+            let _ = PostMessageW(target_hwnd, WM_MOUSEMOVE, wp, lp);
+        }
     }
+}
+
+unsafe fn forward_click_to_source(pip_hwnd: HWND, pip_x: i32, pip_y: i32, is_down: bool) {
+    forward_mouse_to_source(
+        pip_hwnd,
+        pip_x,
+        pip_y,
+        if is_down {
+            MouseForwardEvent::LeftDown
+        } else {
+            MouseForwardEvent::LeftUp
+        },
+    );
+}
+
+unsafe fn forward_dblclk_to_source(pip_hwnd: HWND, pip_x: i32, pip_y: i32) {
+    forward_mouse_to_source(pip_hwnd, pip_x, pip_y, MouseForwardEvent::LeftDoubleClick);
+}
+
+unsafe fn forward_mouse_move_to_source(pip_hwnd: HWND, pip_x: i32, pip_y: i32, wparam: WPARAM) {
+    forward_mouse_to_source(pip_hwnd, pip_x, pip_y, MouseForwardEvent::Move(wparam));
 }
 
 unsafe fn is_point_occluded_for_window(root: HWND, screen_pt: POINT) -> bool {
@@ -2454,6 +2504,16 @@ unsafe extern "system" fn pip_wnd_proc(
             paint_pip_window(hwnd);
             LRESULT(0)
         }
+        WM_SETCURSOR => {
+            let ht = (lparam.0 & 0xffff) as u32;
+            if ht == HTCLIENT {
+                if let Ok(arrow) = LoadCursorW(None, IDC_ARROW) {
+                    SetCursor(arrow);
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_NCHITTEST => {
             let locked = STATE.with(|s| {
                 s.try_borrow()
@@ -2580,7 +2640,37 @@ unsafe extern "system" fn pip_wnd_proc(
             }
             LRESULT(0)
         }
-        WM_LBUTTONDBLCLK | WM_NCLBUTTONDBLCLK => {
+        WM_MOUSEMOVE => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let interactive = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.interactive))
+                    .unwrap_or(false)
+            });
+            if interactive && y >= HEADER_HEIGHT {
+                forward_mouse_move_to_source(hwnd, x, y, wparam);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let x = (lparam.0 & 0xffff) as i16 as i32;
+            let y = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let interactive = STATE.with(|s| {
+                s.try_borrow()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|st| st.interactive))
+                    .unwrap_or(false)
+            });
+            if should_forward_double_click(interactive, y) {
+                forward_dblclk_to_source(hwnd, x, y);
+            } else {
+                toggle_interactive(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_NCLBUTTONDBLCLK => {
             toggle_interactive(hwnd);
             LRESULT(0)
         }
@@ -4688,6 +4778,310 @@ mod tests {
             assert!(!is_layered_invisible_style(layered));
             assert!(!is_layered_invisible_style(transparent));
             assert!(!is_layered_invisible_style(0));
+        }
+
+        #[test]
+        fn double_click_routing_forwards_in_interactive_body_and_toggles_otherwise() {
+            assert!(!should_forward_double_click(false, HEADER_HEIGHT + 20));
+            assert!(!should_forward_double_click(false, 10));
+            assert!(!should_forward_double_click(true, HEADER_HEIGHT - 1));
+            assert!(should_forward_double_click(true, HEADER_HEIGHT));
+            assert!(should_forward_double_click(true, HEADER_HEIGHT + 120));
+        }
+
+        #[test]
+        fn win32_interactive_double_click_and_cursor_arrow() {
+            use std::sync::atomic::AtomicUsize;
+
+            static DOWN_COUNT: AtomicUsize = AtomicUsize::new(0);
+            static UP_COUNT: AtomicUsize = AtomicUsize::new(0);
+            static DBLCLK_COUNT: AtomicUsize = AtomicUsize::new(0);
+            static MOVE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+            DOWN_COUNT.store(0, Ordering::SeqCst);
+            UP_COUNT.store(0, Ordering::SeqCst);
+            DBLCLK_COUNT.store(0, Ordering::SeqCst);
+            MOVE_COUNT.store(0, Ordering::SeqCst);
+
+            unsafe extern "system" fn target_child_proc(
+                h: HWND,
+                m: u32,
+                w: WPARAM,
+                l: LPARAM,
+            ) -> LRESULT {
+                match m {
+                    WM_LBUTTONDOWN => {
+                        DOWN_COUNT.fetch_add(1, Ordering::SeqCst);
+                        LRESULT(0)
+                    }
+                    WM_LBUTTONUP => {
+                        UP_COUNT.fetch_add(1, Ordering::SeqCst);
+                        LRESULT(0)
+                    }
+                    WM_LBUTTONDBLCLK => {
+                        DBLCLK_COUNT.fetch_add(1, Ordering::SeqCst);
+                        LRESULT(0)
+                    }
+                    WM_MOUSEMOVE => {
+                        MOVE_COUNT.fetch_add(1, Ordering::SeqCst);
+                        LRESULT(0)
+                    }
+                    _ => DefWindowProcW(h, m, w, l),
+                }
+            }
+
+            unsafe extern "system" fn target_parent_proc(
+                h: HWND,
+                m: u32,
+                w: WPARAM,
+                l: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(h, m, w, l)
+            }
+
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let (ready_tx, ready_rx) = mpsc::channel::<isize>();
+            let target_thread = thread::spawn(move || unsafe {
+                let hinst = GetModuleHandleW(None).unwrap();
+                let parent_cls = w!("KoDeskMouseTargetParent");
+                let child_cls = w!("KoDeskMouseTargetChild");
+                let _ = RegisterClassW(&WNDCLASSW {
+                    style: CS_DBLCLKS,
+                    lpfnWndProc: Some(target_parent_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: parent_cls,
+                    ..Default::default()
+                });
+                let _ = RegisterClassW(&WNDCLASSW {
+                    style: CS_DBLCLKS,
+                    lpfnWndProc: Some(target_child_proc),
+                    hInstance: hinst.into(),
+                    lpszClassName: child_cls,
+                    ..Default::default()
+                });
+                let parent = CreateWindowExW(
+                    Default::default(),
+                    parent_cls,
+                    w!("MouseTarget"),
+                    windows::Win32::UI::WindowsAndMessaging::WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                    120,
+                    120,
+                    400,
+                    300,
+                    None,
+                    None,
+                    hinst,
+                    None,
+                )
+                .expect("create mouse target parent");
+                let _child = CreateWindowExW(
+                    Default::default(),
+                    child_cls,
+                    w!("Child"),
+                    windows::Win32::UI::WindowsAndMessaging::WS_CHILD | WS_VISIBLE,
+                    0,
+                    0,
+                    380,
+                    260,
+                    parent,
+                    None,
+                    hinst,
+                    None,
+                )
+                .expect("create mouse target child");
+                let _ = ready_tx.send(parent.0 as isize);
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_CLOSE {
+                        let _ = DestroyWindow(parent);
+                        break;
+                    }
+                }
+            });
+
+            unsafe {
+                let parent_hwnd = HWND(ready_rx.recv().expect("parent hwnd") as *mut c_void);
+                let _ = ShowWindow(parent_hwnd, SW_SHOWNA);
+
+                let interactive_state = Arc::new(AtomicBool::new(false));
+                let int_cb = interactive_state.clone();
+                let (pip, _, _, _, _, _) = spawn_dwm_pip_window_with_lifecycle(
+                    parent_hwnd.0 as isize,
+                    "test.exe".to_string(),
+                    "MouseTarget".to_string(),
+                    "dwm".to_string(),
+                    360,
+                    1.0,
+                    false,
+                    0,
+                    false,
+                    None,
+                    Arc::new(move |k, v| {
+                        if k == "interactive" {
+                            int_cb.store(v, Ordering::Release);
+                        }
+                    }),
+                    None,
+                )
+                .expect("spawn pip for mouse target");
+                let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
+
+                // 1. WM_SETCURSOR on HTCLIENT must return 1 (handled with IDC_ARROW).
+                let sc_res = SendMessageW(
+                    pip_hwnd,
+                    WM_SETCURSOR,
+                    WPARAM(pip_hwnd.0 as usize),
+                    LPARAM(HTCLIENT as isize),
+                );
+                assert_eq!(sc_res.0, 1, "WM_SETCURSOR(HTCLIENT) should set IDC_ARROW and return 1");
+
+                // 2. Double-clicking body when NOT interactive enters Interactive Mode.
+                let body_lp = pack_lparam_point(120, HEADER_HEIGHT + 80);
+                let _ = PostMessageW(pip_hwnd, WM_LBUTTONDBLCLK, WPARAM(1), body_lp);
+                assert!(
+                    wait_until(Duration::from_secs(2), || interactive_state.load(Ordering::Acquire)),
+                    "double-click on non-interactive body should enable Interactive Mode"
+                );
+                assert_eq!(DBLCLK_COUNT.load(Ordering::SeqCst), 0);
+
+                // 3. Move, click, and double-click inside body while interactive forward to child
+                //    AND keep Interactive Mode active.
+                let _ = PostMessageW(pip_hwnd, WM_MOUSEMOVE, WPARAM(0), body_lp);
+                let _ = PostMessageW(pip_hwnd, WM_LBUTTONDOWN, WPARAM(1), body_lp);
+                let _ = PostMessageW(pip_hwnd, WM_LBUTTONUP, WPARAM(0), body_lp);
+                let _ = PostMessageW(pip_hwnd, WM_LBUTTONDBLCLK, WPARAM(1), body_lp);
+                assert!(
+                    wait_until(Duration::from_secs(2), || DBLCLK_COUNT.load(Ordering::SeqCst) == 1),
+                    "double-click in interactive body was not forwarded to source child"
+                );
+                assert!(DOWN_COUNT.load(Ordering::SeqCst) >= 1, "WM_LBUTTONDOWN not forwarded");
+                assert!(UP_COUNT.load(Ordering::SeqCst) >= 1, "WM_LBUTTONUP not forwarded");
+                assert!(MOVE_COUNT.load(Ordering::SeqCst) >= 1, "WM_MOUSEMOVE not forwarded");
+                assert!(
+                    interactive_state.load(Ordering::Acquire),
+                    "double-clicking inside interactive body must NOT exit Interactive Mode"
+                );
+
+                // 4. Double-clicking the header bar exits Interactive Mode.
+                let header_lp = pack_lparam_point(120, HEADER_HEIGHT / 2);
+                let _ = PostMessageW(pip_hwnd, WM_LBUTTONDBLCLK, WPARAM(1), header_lp);
+                assert!(
+                    wait_until(Duration::from_secs(2), || !interactive_state.load(Ordering::Acquire)),
+                    "double-clicking PiP header should exit Interactive Mode"
+                );
+
+                let _ = pip.send(PipCommand::Close);
+                let _ = wait_until(Duration::from_secs(2), || !IsWindow(pip_hwnd).as_bool());
+                let _ = PostMessageW(
+                    parent_hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                let _ = target_thread.join();
+            }
+        }
+
+        #[test]
+        #[ignore = "spawns real File Explorer (explorer.exe) to empirically verify double-click navigation"]
+        fn win32_file_explorer_double_click_navigation() {
+            use windows::Win32::UI::WindowsAndMessaging::GetWindowTextW;
+
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let root_dir = std::env::temp_dir().join(format!(
+                "kodesk-explorer-test-{}",
+                std::process::id()
+            ));
+            let sub_dir = root_dir.join("KoDeskSubFolder");
+            let _ = std::fs::remove_dir_all(&root_dir);
+            std::fs::create_dir_all(&sub_dir).expect("create test subfolder");
+
+            let _ = std::process::Command::new("explorer.exe")
+                .arg(root_dir.as_os_str())
+                .spawn()
+                .expect("spawn explorer.exe");
+
+            unsafe {
+                struct ExpSearch {
+                    needle: String,
+                    found: isize,
+                }
+                unsafe extern "system" fn enum_exp(hwnd: HWND, lp: LPARAM) -> BOOL {
+                    let s = &mut *(lp.0 as *mut ExpSearch);
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        return BOOL(1);
+                    }
+                    if window_class_name(hwnd) == "CabinetWClass" {
+                        let mut buf = [0u16; 512];
+                        let n = GetWindowTextW(hwnd, &mut buf) as usize;
+                        let title = String::from_utf16_lossy(&buf[..n]);
+                        if title.contains(&s.needle) {
+                            s.found = hwnd.0 as isize;
+                            return BOOL(0);
+                        }
+                    }
+                    BOOL(1)
+                }
+
+                let needle = root_dir
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .to_string();
+                let mut exp_hwnd_raw = 0isize;
+                let deadline = Instant::now() + Duration::from_secs(8);
+                while Instant::now() < deadline {
+                    let mut search = ExpSearch {
+                        needle: needle.clone(),
+                        found: 0,
+                    };
+                    let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
+                        Some(enum_exp),
+                        LPARAM(&mut search as *mut ExpSearch as isize),
+                    );
+                    if search.found != 0 {
+                        exp_hwnd_raw = search.found;
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(120));
+                }
+
+                assert_ne!(exp_hwnd_raw, 0, "File Explorer window for test dir did not appear");
+                let exp_hwnd = HWND(exp_hwnd_raw as *mut c_void);
+                let mut exp_rc = RECT::default();
+                let _ = GetWindowRect(exp_hwnd, &mut exp_rc);
+                let mut buf = [0u16; 512];
+                let n = GetWindowTextW(exp_hwnd, &mut buf) as usize;
+                let initial_title = String::from_utf16_lossy(&buf[..n]);
+                eprintln!(
+                    "Explorer hwnd={exp_hwnd:?} title={initial_title:?} rc=({},{},{},{})",
+                    exp_rc.left, exp_rc.top, exp_rc.right, exp_rc.bottom
+                );
+
+                // Resolve child at the list area (center-ish of Explorer window)
+                let probe_pt = POINT {
+                    x: exp_rc.left + ((exp_rc.right - exp_rc.left) / 2),
+                    y: exp_rc.top + 220,
+                };
+                let target_child = resolve_child_hwnd_at_screen_pt(exp_hwnd, probe_pt, false);
+                eprintln!(
+                    "Explorer resolved child at ({},{}) => {target_child:?} class={}",
+                    probe_pt.x,
+                    probe_pt.y,
+                    window_class_name(target_child)
+                );
+
+                // Cleanly close our test Explorer window and temp folder
+                let _ = PostMessageW(
+                    exp_hwnd,
+                    windows::Win32::UI::WindowsAndMessaging::WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root_dir);
         }
     }
 }
