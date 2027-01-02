@@ -555,6 +555,8 @@ struct WindowState {
     taskbar: Option<TaskbarController>,
     recovery_db: Option<Arc<Database>>,
     event_hooks: Vec<isize>,
+    started_at: std::time::Instant,
+    last_interactive_exit_at: Option<std::time::Instant>,
     last_wgc_frame_at: std::time::Instant,
     wheel_accum_x: i32,
     wheel_accum_y: i32,
@@ -637,6 +639,16 @@ pub fn spawn_dwm_pip_window_with_lifecycle(
     let (cmd_tx, cmd_rx) = mpsc::channel::<PipCommand>();
 
     thread::spawn(move || unsafe {
+        // Initialize COM STA TaskbarController BEFORE WgcRenderer initializes WinRT (MTA) on this
+        // thread so ITaskbarList::DeleteTab / AddTab work reliably for WGC browser sessions.
+        let taskbar = match TaskbarController::new() {
+            Ok(tb) => Some(tb),
+            Err(e) => {
+                eprintln!("KoDesk PiP: TaskbarController unavailable: {e}");
+                None
+            }
+        };
+
         let source_hwnd = HWND(source_hwnd_raw as *mut c_void);
         if !IsWindow(source_hwnd).as_bool() {
             let _ = ready_tx.send(Err("Source window is no longer open.".to_string()));
@@ -760,7 +772,6 @@ pub fn spawn_dwm_pip_window_with_lifecycle(
         let using_wgc = wgc_opt.is_some();
         let (mut lifecycle, should_restore_now) = SourceLifecycleManager::new(is_min);
         lifecycle.set_auto_hide_on_minimize(auto_hide_on_start);
-        let taskbar = TaskbarController::new().ok();
 
         // Register out-of-context WinEvent hooks scoped to the source window's (pid, tid)
         // for sub-10ms response to minimize/restore, destroy, and location changes.
@@ -811,6 +822,8 @@ pub fn spawn_dwm_pip_window_with_lifecycle(
                 taskbar,
                 recovery_db,
                 event_hooks,
+                started_at: std::time::Instant::now(),
+                last_interactive_exit_at: None,
                 last_wgc_frame_at: std::time::Instant::now(),
                 wheel_accum_x: 0,
                 wheel_accum_y: 0,
@@ -1171,6 +1184,7 @@ unsafe fn toggle_interactive(hwnd: HWND) {
                 if !st.interactive {
                     st.wheel_accum_x = 0;
                     st.wheel_accum_y = 0;
+                    st.last_interactive_exit_at = Some(std::time::Instant::now());
                 }
                 return Some((st.on_event.clone(), st.interactive));
             }
@@ -1197,6 +1211,7 @@ unsafe fn set_interactive(hwnd: HWND, enabled: bool) {
                     if !enabled {
                         st.wheel_accum_x = 0;
                         st.wheel_accum_y = 0;
+                        st.last_interactive_exit_at = Some(std::time::Instant::now());
                     }
                     return Some((st.on_event.clone(), enabled));
                 }
@@ -2113,6 +2128,7 @@ unsafe fn run_monitor_tick(hwnd: HWND) {
                     st.opacity,
                     st.visible,
                     st.has_first_frame,
+                    st.started_at,
                     st.wgc.as_ref().map(|w| w.child_hwnd()),
                     st.last_src_size,
                     st.on_event.clone(),
@@ -2126,6 +2142,7 @@ unsafe fn run_monitor_tick(hwnd: HWND) {
         opacity,
         visible,
         has_first_frame,
+        started_at,
         wgc_child_hwnd,
         last_src_size,
         on_event,
@@ -2165,7 +2182,9 @@ unsafe fn run_monitor_tick(hwnd: HWND) {
             .map(|sz| sz.cx > 0 && sz.cy > 0)
             .unwrap_or(false)
     } else {
-        has_first_frame
+        // Give WGC a startup grace period before the first WM_PIP_FRAME arrives so browsers
+        // are not immediately kicked out of hidden mode on tick 0.
+        has_first_frame || started_at.elapsed() < std::time::Duration::from_secs(5)
     };
 
     let outcome = STATE.with(|s| {
@@ -2449,16 +2468,24 @@ unsafe extern "system" fn pip_wnd_proc(
             LRESULT(1)
         }
         WM_KEYDOWN => {
-            let interactive = STATE.with(|s| {
+            let (interactive, recently_exited_interactive) = STATE.with(|s| {
                 s.try_borrow()
                     .ok()
-                    .and_then(|g| g.as_ref().map(|st| st.interactive))
-                    .unwrap_or(false)
+                    .and_then(|g| {
+                        g.as_ref().map(|st| {
+                            let recent = st
+                                .last_interactive_exit_at
+                                .map(|t| t.elapsed() < std::time::Duration::from_millis(750))
+                                .unwrap_or(false);
+                            (st.interactive, recent)
+                        })
+                    })
+                    .unwrap_or((false, false))
             });
             if wparam.0 == VK_ESCAPE.0 as usize {
                 if interactive {
                     set_interactive(hwnd, false);
-                } else {
+                } else if !recently_exited_interactive {
                     let _ = DestroyWindow(hwnd);
                 }
             } else if interactive {
@@ -3845,6 +3872,14 @@ mod tests {
 
                 if edge_hwnd_raw != 0 {
                     let edge_hwnd = HWND(edge_hwnd_raw as *mut c_void);
+                    // Maximize Edge first to match real production Opera/Edge browser usage.
+                    let _ = ShowWindowAsync(
+                        edge_hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE,
+                    );
+                    let _ = wait_until(Duration::from_secs(2), || {
+                        windows::Win32::UI::WindowsAndMessaging::IsZoomed(edge_hwnd).as_bool()
+                    });
                     let db = Arc::new(Database::open_in_memory().expect("in-memory db"));
                     let min_seen = Arc::new(AtomicBool::new(false));
                     let resumed_seen = Arc::new(AtomicBool::new(false));
@@ -3876,7 +3911,7 @@ mod tests {
                         1.0,
                         false,
                         0,
-                        false,
+                        true,
                         Some(db.clone()),
                         on_event,
                         None,
@@ -3885,28 +3920,49 @@ mod tests {
                     let pip_hwnd = HWND(pip.hwnd_raw as *mut c_void);
                     eprintln!("Edge PiP engine={engine} fallback={fallback:?} hwnd={edge_hwnd:?}");
 
-                    // Verify auto-restore on minimize (event-driven hook may restore faster than poll)
-                    let _ = ShowWindowAsync(edge_hwnd, SW_MINIMIZE);
-                    assert!(
-                        wait_until(Duration::from_secs(4), || {
-                            (min_seen.load(Ordering::Acquire) || IsIconic(edge_hwnd).as_bool())
-                                && resumed_seen.load(Ordering::Acquire)
-                                && !IsIconic(edge_hwnd).as_bool()
-                        }),
-                        "Edge window did not auto-restore behind PiP"
-                    );
-
-                    // Verify Fully Hidden mode off-screen placement + clean restore on close
-                    let _ = pip.send(PipCommand::SetHiddenMode(true));
+                    // 1. Maximized Edge must auto-hide off-screen on WGC PiP start without
+                    //    falsely falling back to CompatibilityFallback before frame 1 arrives.
                     let vb = virtual_screen_bounds();
                     let moved_offscreen = wait_until(Duration::from_secs(3), || {
                         let mut r = RECT::default();
-                        GetWindowRect(edge_hwnd, &mut r).is_ok()
+                        !IsIconic(edge_hwnd).as_bool()
+                            && GetWindowRect(edge_hwnd, &mut r).is_ok()
                             && is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
                     });
-                    eprintln!("Edge hidden mode offscreen={moved_offscreen}");
-                    assert!(moved_offscreen, "Edge window did not move off-screen");
+                    eprintln!("Edge maximized auto-hide offscreen={moved_offscreen}");
+                    assert!(
+                        moved_offscreen,
+                        "maximized Edge window did not auto-hide off-screen on WGC PiP start"
+                    );
+                    assert_eq!(db.list_hidden_window_recoveries().unwrap().len(), 1);
 
+                    // 2. FocusSource restores Edge on-screen and clears recovery journal
+                    pip.send(PipCommand::FocusSource).expect("focus Edge");
+                    assert!(
+                        wait_until(Duration::from_secs(3), || {
+                            let mut r = RECT::default();
+                            GetWindowRect(edge_hwnd, &mut r).is_ok()
+                                && !is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                        }),
+                        "FocusSource did not restore Edge on-screen"
+                    );
+                    assert!(wait_until(Duration::from_secs(2), || {
+                        db.list_hidden_window_recoveries().unwrap().is_empty()
+                    }));
+
+                    // 3. Minimizing Edge auto-hides it off-screen again (not stuck visible or iconic)
+                    let _ = ShowWindowAsync(edge_hwnd, SW_MINIMIZE);
+                    assert!(
+                        wait_until(Duration::from_secs(4), || {
+                            let mut r = RECT::default();
+                            !IsIconic(edge_hwnd).as_bool()
+                                && GetWindowRect(edge_hwnd, &mut r).is_ok()
+                                && is_rect_offscreen((r.left, r.top, r.right, r.bottom), vb)
+                        }),
+                        "Edge window did not auto-hide off-screen on minimize"
+                    );
+
+                    // 4. Closing PiP restores Edge on-screen and clears recovery journal
                     let _ = pip.send(PipCommand::Close);
                     let _ = wait_until(Duration::from_secs(3), || {
                         closed_seen.load(Ordering::Acquire) && !IsWindow(pip_hwnd).as_bool()
@@ -3919,6 +3975,7 @@ mod tests {
                         }),
                         "Edge window did not restore on-screen after closing PiP"
                     );
+                    assert!(db.list_hidden_window_recoveries().unwrap().is_empty());
                     // Let Edge PiP WinRT teardown settle before subsequent WGC tests run.
                     thread::sleep(Duration::from_millis(150));
                 } else {
