@@ -68,10 +68,23 @@ float4 PSMain(VSOut i) : SV_Target {
 
 /// Recommended capture engine for a given process name.
 /// Browsers use hardware-accelerated MPO video planes that appear black in DWM thumbnails,
-/// so WGC captures the real composited video frame live.
+/// and Windows File Explorer (`explorer.exe`) stops painting `DirectUIHWND` when moved
+/// off-screen for DWM hidden mode (rendering a blank white client area). WGC + Mode D
+/// keeps them on-screen at alpha=1 and captures the real composited frame live.
 pub fn recommended_engine_for_process(process_name: &str) -> &'static str {
     let lower = process_name.to_lowercase();
-    for needle in ["opera", "chrome", "msedge", "edge", "firefox", "brave", "vivaldi", "arc"] {
+    for needle in [
+        "opera",
+        "chrome",
+        "msedge",
+        "edge",
+        "firefox",
+        "brave",
+        "vivaldi",
+        "arc",
+        "explorer",
+        "notepad",
+    ] {
         if lower.contains(needle) {
             return "wgc";
         }
@@ -595,9 +608,10 @@ mod tests {
         assert_eq!(recommended_engine_for_process("opera.exe"), "wgc");
         assert_eq!(recommended_engine_for_process("chrome.exe"), "wgc");
         assert_eq!(recommended_engine_for_process("msedge.exe"), "wgc");
+        assert_eq!(recommended_engine_for_process("explorer.exe"), "wgc");
         assert_eq!(recommended_engine_for_process("Code.exe"), "dwm");
         assert_eq!(recommended_engine_for_process("WindowsTerminal.exe"), "dwm");
-        assert_eq!(recommended_engine_for_process("notepad.exe"), "dwm");
+        assert_eq!(recommended_engine_for_process("notepad.exe"), "wgc");
     }
 
     #[test]
@@ -934,5 +948,466 @@ tick();setInterval(tick,120);
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&profile_dir);
+    }
+
+    #[test]
+    #[ignore = "empirical WGC pixel probe on real explorer.exe"]
+    fn wgc_pixel_probe_file_explorer_mode_d() {
+        use std::collections::HashSet;
+        use std::time::{Duration, Instant};
+        use windows::core::{w, Interface};
+        use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, GetWindowLongW, GetWindowRect, GetWindowTextW,
+            IsWindowVisible, PostMessageW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE,
+            HWND_BOTTOM, HWND_TOP, LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+            SWP_NOSIZE, WM_CLOSE, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        };
+
+        let temp_dir = std::env::temp_dir().join(format!("kodesk-exp-wgc-{}", std::process::id()));
+        let sub_dir = temp_dir.join("KoDeskSampleFolder");
+        let _ = std::fs::remove_dir_all(&temp_dir);
+        std::fs::create_dir_all(&sub_dir).expect("create sample folder");
+
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(temp_dir.as_os_str())
+            .spawn()
+            .expect("spawn explorer.exe");
+
+        unsafe {
+            struct ExpSearch {
+                needle: String,
+                found: isize,
+            }
+            unsafe extern "system" fn enum_exp(hwnd: HWND, lp: LPARAM) -> BOOL {
+                let s = &mut *(lp.0 as *mut ExpSearch);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let mut cls = [0u16; 128];
+                let cn = GetClassNameW(hwnd, &mut cls) as usize;
+                if String::from_utf16_lossy(&cls[..cn]) == "CabinetWClass" {
+                    let mut buf = [0u16; 512];
+                    let n = GetWindowTextW(hwnd, &mut buf) as usize;
+                    let title = String::from_utf16_lossy(&buf[..n]);
+                    if title.contains(&s.needle) {
+                        s.found = hwnd.0 as isize;
+                        return BOOL(0);
+                    }
+                }
+                BOOL(1)
+            }
+
+            let needle = temp_dir.file_name().unwrap().to_string_lossy().to_string();
+            let mut exp_raw = 0isize;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                let mut search = ExpSearch { needle: needle.clone(), found: 0 };
+                let _ = EnumWindows(Some(enum_exp), LPARAM(&mut search as *mut ExpSearch as isize));
+                if search.found != 0 {
+                    exp_raw = search.found;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(120));
+            }
+            assert_ne!(exp_raw, 0, "Explorer window did not appear");
+            let exp_hwnd = HWND(exp_raw as *mut c_void);
+            let orig_ex = GetWindowLongW(exp_hwnd, GWL_EXSTYLE);
+            let mut orig_rc = RECT::default();
+            let _ = GetWindowRect(exp_hwnd, &mut orig_rc);
+
+            let parent_hinst = GetModuleHandleW(None).unwrap();
+            let parent_cls = w!("KoDeskExpProbeParent");
+            unsafe extern "system" fn probe_wnd_proc(
+                h: HWND,
+                m: u32,
+                w: WPARAM,
+                l: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(h, m, w, l)
+            }
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(probe_wnd_proc),
+                hInstance: parent_hinst.into(),
+                lpszClassName: parent_cls,
+                ..Default::default()
+            });
+            let parent = CreateWindowExW(
+                Default::default(),
+                parent_cls,
+                w!("ExpProbe"),
+                windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
+                0,
+                0,
+                320,
+                200,
+                None,
+                None,
+                parent_hinst,
+                None,
+            )
+            .expect("exp probe parent");
+
+            let mut renderer =
+                WgcRenderer::new(parent, exp_hwnd, 0, 0, 320, 200, 0x8002).expect("WgcRenderer::new");
+
+            let inspect_client = |r: &mut WgcRenderer, label: &str| -> (u32, f64, f64, usize, u32, u32) {
+                r.drain_without_present();
+                std::thread::sleep(Duration::from_millis(250));
+                let mut frames = 0u32;
+                let mut min_luma = 255.0f64;
+                let mut max_luma = 0.0f64;
+                let mut non_black = 0u32;
+                let mut non_white = 0u32;
+                let mut distinct = HashSet::new();
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(1200) {
+                    if let Ok(frame) = r.frame_pool.TryGetNextFrame() {
+                        if let Ok(surface) = frame.Surface() {
+                            if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
+                                if let Ok(tex) = access.GetInterface::<ID3D11Texture2D>() {
+                                    let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                    tex.GetDesc(&mut desc);
+                                    desc.Usage = D3D11_USAGE_STAGING;
+                                    desc.BindFlags = 0;
+                                    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                                    desc.MiscFlags = 0;
+                                    let mut staging: Option<ID3D11Texture2D> = None;
+                                    if r.d3d_device.CreateTexture2D(&desc, None, Some(&mut staging)).is_ok() {
+                                        if let Some(st) = staging {
+                                            r.d3d_context.CopyResource(&st, &tex);
+                                            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                            if r.d3d_context.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_ok() {
+                                                let w = desc.Width as usize;
+                                                let h = desc.Height as usize;
+                                                let pitch = mapped.RowPitch as usize;
+                                                let base = mapped.pData as *const u8;
+                                                let mut f_nb = 0u32;
+                                                let mut f_nw = 0u32;
+                                                let mut f_dist = HashSet::new();
+                                                let mut f_min = 255.0f64;
+                                                let mut f_max = 0.0f64;
+                                                // Sample client area below titlebar/ribbon: y=30%..90%, x=10%..90%
+                                                for gy in 0..16usize {
+                                                    let y = (h * (30 + gy * 4)) / 100;
+                                                    if y >= h { continue; }
+                                                    for gx in 0..16usize {
+                                                        let x = (w * (10 + gx * 5)) / 100;
+                                                        if x >= w { continue; }
+                                                        let px = base.add(y * pitch + x * 4);
+                                                        let b = *px as f64;
+                                                        let g = *px.add(1) as f64;
+                                                        let rr = *px.add(2) as f64;
+                                                        let luma = 0.2126 * rr + 0.7152 * g + 0.0722 * b;
+                                                        if luma < f_min { f_min = luma; }
+                                                        if luma > f_max { f_max = luma; }
+                                                        if rr > 15.0 || g > 15.0 || b > 15.0 { f_nb += 1; }
+                                                        if rr < 240.0 || g < 240.0 || b < 240.0 { f_nw += 1; }
+                                                        f_dist.insert(((rr as u32 / 8) << 16) | ((g as u32 / 8) << 8) | (b as u32 / 8));
+                                                    }
+                                                }
+                                                r.d3d_context.Unmap(&st, 0);
+                                                frames += 1;
+                                                if f_min < min_luma { min_luma = f_min; }
+                                                if f_max > max_luma { max_luma = f_max; }
+                                                if f_nb > non_black { non_black = f_nb; }
+                                                if f_nw > non_white { non_white = f_nw; }
+                                                if f_dist.len() > distinct.len() { distinct = f_dist; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let _ = frame.Close();
+                    }
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                eprintln!(
+                    "EXP_PROBE | {label:28} | frames={frames:2} | luma=[{min_luma:5.1}, {max_luma:5.1}] | distinct={:2} | nb={non_black:3}/256 | nw={non_white:3}/256",
+                    distinct.len()
+                );
+                (frames, min_luma, max_luma, distinct.len(), non_black, non_white)
+            };
+
+            std::thread::sleep(Duration::from_millis(500));
+            inspect_client(&mut renderer, "Baseline on-screen");
+
+            // Mode D: WS_EX_LAYERED | WS_EX_TRANSPARENT, alpha=1, HWND_BOTTOM
+            let _ = SetWindowLongW(
+                exp_hwnd,
+                GWL_EXSTYLE,
+                orig_ex | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32,
+            );
+            let _ = SetLayeredWindowAttributes(exp_hwnd, COLORREF(0), 1, LWA_ALPHA);
+            let _ = SetWindowPos(
+                exp_hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+            );
+            std::thread::sleep(Duration::from_millis(400));
+            let (d_frames, d_min, d_max, d_distinct, d_nb, d_nw) =
+                inspect_client(&mut renderer, "Mode D alpha=1 HWND_BOTTOM");
+
+            // Restore Explorer cleanly before closing
+            let _ = SetLayeredWindowAttributes(exp_hwnd, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetWindowLongW(exp_hwnd, GWL_EXSTYLE, orig_ex);
+            let _ = SetWindowPos(
+                exp_hwnd,
+                HWND_TOP,
+                orig_rc.left,
+                orig_rc.top,
+                orig_rc.right - orig_rc.left,
+                orig_rc.bottom - orig_rc.top,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            drop(renderer);
+            let _ = DestroyWindow(parent);
+            let _ = PostMessageW(exp_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+
+            assert!(d_frames >= 2, "Explorer Mode D delivered too few WGC frames: {d_frames}");
+            assert!(d_nb > 0, "Explorer Mode D client area is solid black");
+            assert!(d_nw > 0, "Explorer Mode D client area is solid white");
+            assert!(
+                d_distinct >= 2 || (d_max - d_min) > 10.0,
+                "Explorer Mode D client area appears blank: luma=[{d_min},{d_max}] distinct={d_distinct}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    #[ignore = "empirical WGC pixel probe on real notepad.exe with typed text in Mode D"]
+    fn wgc_pixel_probe_notepad_mode_d() {
+        use std::time::{Duration, Instant};
+        use windows::core::{w, Interface};
+        use windows::Win32::Foundation::{BOOL, COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING,
+        };
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumChildWindows, EnumWindows, GetClassNameW, GetWindowLongW, GetWindowRect,
+            GetWindowThreadProcessId, IsWindowVisible, PostMessageW, SendMessageW,
+            SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, HWND_BOTTOM, HWND_TOP,
+            LWA_ALPHA, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WM_CLOSE,
+            WM_SETTEXT, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+        };
+
+        let mut child = std::process::Command::new("notepad.exe")
+            .spawn()
+            .expect("spawn notepad.exe");
+        let pid = child.id();
+
+        unsafe {
+            struct NpSearch {
+                pid: u32,
+                found: isize,
+            }
+            unsafe extern "system" fn enum_np(hwnd: HWND, lp: LPARAM) -> BOOL {
+                let s = &mut *(lp.0 as *mut NpSearch);
+                if !IsWindowVisible(hwnd).as_bool() {
+                    return BOOL(1);
+                }
+                let mut p = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut p));
+                if p == s.pid {
+                    let mut cls = [0u16; 128];
+                    let cn = GetClassNameW(hwnd, &mut cls) as usize;
+                    if String::from_utf16_lossy(&cls[..cn]) == "Notepad" {
+                        s.found = hwnd.0 as isize;
+                        return BOOL(0);
+                    }
+                }
+                BOOL(1)
+            }
+            unsafe extern "system" fn enum_edit(hwnd: HWND, lp: LPARAM) -> BOOL {
+                let mut cls = [0u16; 128];
+                let cn = GetClassNameW(hwnd, &mut cls) as usize;
+                let name = String::from_utf16_lossy(&cls[..cn]);
+                if name.eq_ignore_ascii_case("Edit") || name.eq_ignore_ascii_case("RichEditD2DPT") {
+                    let out = &mut *(lp.0 as *mut isize);
+                    *out = hwnd.0 as isize;
+                    return BOOL(0);
+                }
+                BOOL(1)
+            }
+
+            let mut np_raw = 0isize;
+            let dl = Instant::now() + Duration::from_secs(6);
+            while Instant::now() < dl {
+                let mut s = NpSearch { pid, found: 0 };
+                let _ = EnumWindows(Some(enum_np), LPARAM(&mut s as *mut NpSearch as isize));
+                if s.found != 0 {
+                    np_raw = s.found;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert_ne!(np_raw, 0, "Notepad did not appear");
+            let np_hwnd = HWND(np_raw as *mut c_void);
+
+            let mut edit_raw = 0isize;
+            let _ = EnumChildWindows(np_hwnd, Some(enum_edit), LPARAM(&mut edit_raw as *mut isize as isize));
+            assert_ne!(edit_raw, 0, "Notepad Edit control not found");
+            let edit_hwnd = HWND(edit_raw as *mut c_void);
+
+            let wide: Vec<u16> = "HELLO KODESK 12345\r\nLINE TWO\r\nLINE THREE\r\nLINE FOUR\0"
+                .encode_utf16()
+                .collect();
+            let _ = SendMessageW(edit_hwnd, WM_SETTEXT, WPARAM(0), LPARAM(wide.as_ptr() as isize));
+
+            let orig_ex = GetWindowLongW(np_hwnd, GWL_EXSTYLE);
+            let mut orig_rc = RECT::default();
+            let _ = GetWindowRect(np_hwnd, &mut orig_rc);
+
+            let parent_hinst = GetModuleHandleW(None).unwrap();
+            let parent_cls = w!("KoDeskNpProbeParent");
+            unsafe extern "system" fn probe_wnd_proc(
+                h: HWND,
+                m: u32,
+                w: WPARAM,
+                l: LPARAM,
+            ) -> LRESULT {
+                DefWindowProcW(h, m, w, l)
+            }
+            let _ = RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(probe_wnd_proc),
+                hInstance: parent_hinst.into(),
+                lpszClassName: parent_cls,
+                ..Default::default()
+            });
+            let parent = CreateWindowExW(
+                Default::default(),
+                parent_cls,
+                w!("NpProbe"),
+                windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
+                0,
+                0,
+                320,
+                200,
+                None,
+                None,
+                parent_hinst,
+                None,
+            )
+            .expect("np probe parent");
+
+            let renderer =
+                WgcRenderer::new(parent, np_hwnd, 0, 0, 320, 200, 0x8004).expect("WgcRenderer::new");
+
+            // Enter Mode D
+            let _ = SetWindowLongW(
+                np_hwnd,
+                GWL_EXSTYLE,
+                orig_ex | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32,
+            );
+            let _ = SetLayeredWindowAttributes(np_hwnd, COLORREF(0), 1, LWA_ALPHA);
+            let _ = SetWindowPos(
+                np_hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+            );
+            std::thread::sleep(Duration::from_millis(400));
+
+            let mut frames = 0u32;
+            let mut min_luma = 255.0f64;
+            let mut non_white = 0u32;
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(1200) {
+                if let Ok(frame) = renderer.frame_pool.TryGetNextFrame() {
+                    if let Ok(surface) = frame.Surface() {
+                        if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
+                            if let Ok(tex) = access.GetInterface::<ID3D11Texture2D>() {
+                                let mut desc = D3D11_TEXTURE2D_DESC::default();
+                                tex.GetDesc(&mut desc);
+                                desc.Usage = D3D11_USAGE_STAGING;
+                                desc.BindFlags = 0;
+                                desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                                desc.MiscFlags = 0;
+                                let mut staging: Option<ID3D11Texture2D> = None;
+                                if renderer.d3d_device.CreateTexture2D(&desc, None, Some(&mut staging)).is_ok() {
+                                    if let Some(st) = staging {
+                                        renderer.d3d_context.CopyResource(&st, &tex);
+                                        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+                                        if renderer.d3d_context.Map(&st, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).is_ok() {
+                                            let w = desc.Width as usize;
+                                            let h = desc.Height as usize;
+                                            let pitch = mapped.RowPitch as usize;
+                                            let base = mapped.pData as *const u8;
+                                            let mut f_min = 255.0f64;
+                                            let mut f_nw = 0u32;
+                                            // Scan every 2nd pixel in text region y=15%..45%, x=2%..45%
+                                            let y0 = (h * 15) / 100;
+                                            let y1 = (h * 45) / 100;
+                                            let x0 = (w * 2) / 100;
+                                            let x1 = (w * 45) / 100;
+                                            let mut y = y0;
+                                            while y < y1 {
+                                                let mut x = x0;
+                                                while x < x1 {
+                                                    let px = base.add(y * pitch + x * 4);
+                                                    let b = *px as f64;
+                                                    let g = *px.add(1) as f64;
+                                                    let rr = *px.add(2) as f64;
+                                                    let luma = 0.2126 * rr + 0.7152 * g + 0.0722 * b;
+                                                    if luma < f_min { f_min = luma; }
+                                                    if luma < 150.0 { f_nw += 1; }
+                                                    x += 2;
+                                                }
+                                                y += 2;
+                                            }
+                                            renderer.d3d_context.Unmap(&st, 0);
+                                            frames += 1;
+                                            if f_min < min_luma { min_luma = f_min; }
+                                            if f_nw > non_white { non_white = f_nw; }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let _ = frame.Close();
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            eprintln!("NP_PROBE | Mode D | frames={frames} | min_luma={min_luma:.1} | dark_text_px={non_white}");
+
+            let _ = SetLayeredWindowAttributes(np_hwnd, COLORREF(0), 255, LWA_ALPHA);
+            let _ = SetWindowLongW(np_hwnd, GWL_EXSTYLE, orig_ex);
+            let _ = SetWindowPos(
+                np_hwnd,
+                HWND_TOP,
+                orig_rc.left,
+                orig_rc.top,
+                orig_rc.right - orig_rc.left,
+                orig_rc.bottom - orig_rc.top,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            drop(renderer);
+            let _ = DestroyWindow(parent);
+            let _ = PostMessageW(np_hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+
+            assert!(frames >= 2, "Notepad Mode D delivered too few WGC frames: {frames}");
+            assert!(min_luma < 150.0 && non_white > 0, "Notepad Mode D client area looks blank white: min_luma={min_luma} dark_text_px={non_white}");
+        }
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

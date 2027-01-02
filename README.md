@@ -8,11 +8,12 @@ KoDesk is a minimalist, local-first Windows desktop companion built with **Tauri
 
 ## What's Built (v0.1.0)
 
-- **Universal Window PiP Engine (`src-tauri/src/platform/windows/pip_dwm.rs`):**
-  - Zero-copy, zero-border native **DWM Thumbnail API** mirroring on a Win32 borderless always-on-top `HWND` (`WS_EX_NOACTIVATE` passive mode).
+- **Universal Window PiP Engine (`src-tauri/src/platform/windows/pip_dwm.rs`, `pip_wgc.rs`, `source_lifecycle.rs`):**
+  - Hybrid zero-copy **DWM Thumbnail API** (Win32/dev apps) and **Windows Graphics Capture** (browsers & File Explorer/Control Panel) with **Mode D layered-invisible hiding** (`WS_EX_LAYERED | WS_EX_TRANSPARENT`, `alpha=1`, `HWND_BOTTOM`, `ITaskbarList::DeleteTab`).
+  - **Interactive Mode** with `IDC_ARROW` cursor handling, forwarded clicks/double-clicks/hover (`DirectUIHWND` / `SysTreeView32`), coordinate-aware nested scrollable wheel forwarding (`LayeredWheelDispatchGuard`), and deduplicated typing (`WM_CHAR` / `WM_KEYDOWN` routing).
   - Never streams frames as base64 over Tauri IPC.
-  - Drag anywhere to move, corner-drag aspect-ratio resize, double-click to focus original (Mode B), right-click menu (Focus, Compact 320px, Expanded 560px, Lock/Unlock, Opacity, Close), `Esc` to close PiP without closing the source app.
-  - Automatic detection of source window close (`!IsWindow`), minimize (`IsIconic`), and elevated/UIPI protection.
+  - Drag anywhere to move, 8-way aspect-ratio resize, right-click menu (Interactive, Hide Source, Focus, Compact 360px, Expanded 560px, Lock/Unlock, Opacity, Close), `Esc` to exit Interactive Mode or close PiP without closing the source app.
+  - Automatic background restore for minimized sources, `SetWinEventHook` event-driven detection, SQLite crash-recovery journal (`hidden_window_recovery`), and up-front UIPI/elevation detection.
 - **Radial Launcher (`src/windows/launcher/`):**
   - Pre-warmed transparent borderless window summoned via global shortcut (**`Ctrl+Shift+Space`** default, configurable with conflict detection).
   - Cursor-anchored, clamped to the active monitor work area.
@@ -71,4 +72,6 @@ npm run tauri build
 - [IMPLEMENTATION_PLAN.md](file:///D:/KoDesk/docs/IMPLEMENTATION_PLAN.md) — Phase-gated roadmap (Phase 0–7)
 - [PHASE0_SPIKE_NOTES.md](file:///D:/KoDesk/docs/PHASE0_SPIKE_NOTES.md) — Measured spike results on Windows 10 22H2
 - [ARCHITECTURE.md](file:///D:/KoDesk/docs/ARCHITECTURE.md) — Module boundaries & data flow
+- [COMPATIBILITY.md](file:///D:/KoDesk/docs/COMPATIBILITY.md) — Buyer-facing OS & app compatibility matrix
+- [WINDOWS_CODE_SIGNING.md](file:///D:/KoDesk/docs/WINDOWS_CODE_SIGNING.md) — Azure Trusted Signing & PFX code-signing guide
 - [KNOWN_LIMITATIONS.md](file:///D:/KoDesk/docs/KNOWN_LIMITATIONS.md) — Windows OS & v0.1 limitations
