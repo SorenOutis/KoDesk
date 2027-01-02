@@ -37,9 +37,9 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, PostMessageW, RegisterClassW, SetWindowPos,
-    ShowWindow, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, WNDCLASSW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_DISABLED,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, LoadCursorW, PostMessageW, RegisterClassW,
+    SetWindowPos, ShowWindow, HWND_TOP, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOWNA, WNDCLASSW, WS_CHILD, WS_CLIPSIBLINGS, WS_DISABLED,
 };
 
 use crate::platform::traits::PipCapabilities;
@@ -238,6 +238,7 @@ impl WgcRenderer {
             let wc = WNDCLASSW {
                 lpfnWndProc: Some(surface_wnd_proc),
                 hInstance: hinstance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
                 lpszClassName: class_name,
                 ..Default::default()
             };
