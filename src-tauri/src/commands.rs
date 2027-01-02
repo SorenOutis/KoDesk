@@ -282,7 +282,7 @@ pub fn get_widget_instance(
 }
 
 #[tauri::command]
-pub fn create_widget_instance(
+pub async fn create_widget_instance(
     app: AppHandle,
     state: State<'_, AppState>,
     widget_id: String,
@@ -315,7 +315,7 @@ pub fn create_widget_instance(
 }
 
 #[tauri::command]
-pub fn update_widget_instance(
+pub async fn update_widget_instance(
     app: AppHandle,
     state: State<'_, AppState>,
     instance: WidgetInstanceRecord,
@@ -326,7 +326,7 @@ pub fn update_widget_instance(
 }
 
 #[tauri::command]
-pub fn delete_widget_instance(
+pub async fn delete_widget_instance(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,
@@ -419,7 +419,7 @@ pub fn snapshot_workspace(state: State<'_, AppState>, id: String) -> Result<usiz
 }
 
 #[tauri::command]
-pub fn switch_workspace(
+pub async fn switch_workspace(
     app: AppHandle,
     state: State<'_, AppState>,
     id: String,

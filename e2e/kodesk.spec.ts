@@ -61,9 +61,11 @@ test.describe('Radial Launcher (launcher.html)', () => {
     await page.keyboard.press('Escape');
     await expect(page.getByRole('button', { name: 'Window PiP' })).toBeVisible();
 
-    // Keyboard shortcut '2' opens Widgets sub-panel
+    // Keyboard shortcut '2' opens Widgets sub-panel and clicking a widget card dismisses/resets cleanly
     await page.keyboard.press('2');
     await expect(page.getByRole('heading', { name: 'Quick Notes' })).toBeVisible();
+    await page.getByRole('heading', { name: 'Quick Notes' }).click();
+    await expect(page.getByRole('button', { name: 'Window PiP' })).toBeVisible();
   });
 });
 

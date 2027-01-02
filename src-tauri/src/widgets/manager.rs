@@ -58,7 +58,7 @@ impl WidgetManager {
         }
 
         let url = format!("widget-host.html?id={}", record.id);
-        WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
+        let win = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(url.into()))
             .title(&record.title)
             .inner_size(record.width as f64, record.height as f64)
             .position(cx as f64, cy as f64)
@@ -68,8 +68,10 @@ impl WidgetManager {
             .skip_taskbar(true)
             .resizable(true)
             .shadow(false)
+            .visible(true)
             .build()
             .map_err(|e| e.to_string())?;
+        let _ = win.show();
 
         Ok(())
     }
@@ -101,5 +103,23 @@ impl WidgetManager {
             }
         }
         next
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formats_widget_window_label_consistently() {
+        assert_eq!(WidgetManager::window_label("w-abc123"), "widget-w-abc123");
+    }
+
+    #[test]
+    fn tracks_global_visibility_flag_toggle() {
+        let mgr = WidgetManager::new();
+        assert!(*mgr.all_visible.lock().unwrap());
+        *mgr.all_visible.lock().unwrap() = false;
+        assert!(!*mgr.all_visible.lock().unwrap());
     }
 }

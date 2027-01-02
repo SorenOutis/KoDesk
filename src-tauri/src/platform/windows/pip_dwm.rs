@@ -26,19 +26,21 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, EnumChildWindows, GetClassNameW, GetClientRect, GetCursorPos,
-    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowRect, GetWindowThreadProcessId,
-    IsChild, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetForegroundWindow, SetTimer, SetWindowPos, ShowWindow,
-    ShowWindowAsync, TrackPopupMenu, TranslateMessage, WindowFromPoint, CS_DBLCLKS, GUITHREADINFO,
+    GetForegroundWindow, GetGUIThreadInfo, GetMessageW, GetWindowLongW, GetWindowRect,
+    GetWindowThreadProcessId, IsChild, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    PostMessageW, PostQuitMessage, RegisterClassW, SendMessageTimeoutW, SendMessageW,
+    SetForegroundWindow, SetTimer, SetWindowLongW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    TrackPopupMenu, TranslateMessage, WindowFromPoint, CS_DBLCLKS, GUITHREADINFO, GWL_EXSTYLE,
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
     HTTOPRIGHT, HWND_BOTTOM, HWND_TOPMOST, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG,
-    SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_RESTORE, SW_SHOWNA,
-    SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP, WM_CHAR, WM_DESTROY, WM_ERASEBKGND,
-    WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDBLCLK,
-    WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WMSZ_BOTTOM, WMSZ_BOTTOMLEFT,
-    WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_TIMER, WM_VSCROLL, WS_CLIPCHILDREN,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    SMTO_ABORTIFHUNG, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    SW_RESTORE, SW_SHOWNA, SW_SHOWNOACTIVATE, TPM_RETURNCMD, TPM_RIGHTBUTTON, WNDCLASSW, WM_APP,
+    WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_HSCROLL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_PAINT, WM_RBUTTONUP, WM_SIZE, WM_SIZING, WMSZ_BOTTOM,
+    WMSZ_BOTTOMLEFT, WMSZ_LEFT, WMSZ_TOP, WMSZ_TOPLEFT, WMSZ_TOPRIGHT, WM_TIMER, WM_VSCROLL,
+    WS_CLIPCHILDREN, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1410,6 +1412,56 @@ unsafe fn is_point_occluded_for_window(root: HWND, screen_pt: POINT) -> bool {
     !(hit == root || IsChild(root, hit).as_bool())
 }
 
+/// Returns true when a window has Mode D layered-invisible click-through styles applied
+/// (`WS_EX_LAYERED | WS_EX_TRANSPARENT`), meaning it is visually transparent at alpha=1
+/// and can safely be raised invisibly with `SWP_NOACTIVATE` for coordinate-aware wheel hit-testing.
+fn is_layered_invisible_style(ex_style: i32) -> bool {
+    let flags = (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32;
+    (ex_style & flags) == flags
+}
+
+/// Temporarily clears `WS_EX_TRANSPARENT` and raises a Mode D invisible window to
+/// `HWND_TOPMOST` (with `SWP_NOACTIVATE`) so Chromium's `WindowFromPoint` wheel hit-test
+/// succeeds for nested scrollable containers (chat popups, drawers, modals, iframes).
+/// Always restores the original style and `HWND_BOTTOM` on drop.
+struct LayeredWheelDispatchGuard {
+    hwnd: HWND,
+    orig_ex_style: i32,
+}
+
+impl LayeredWheelDispatchGuard {
+    unsafe fn enter(hwnd: HWND, orig_ex_style: i32) -> Self {
+        let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, orig_ex_style & !(WS_EX_TRANSPARENT.0 as i32));
+        let _ = SetWindowPos(
+            hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+        Self { hwnd, orig_ex_style }
+    }
+}
+
+impl Drop for LayeredWheelDispatchGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = SetWindowLongW(self.hwnd, GWL_EXSTYLE, self.orig_ex_style);
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_BOTTOM,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+}
+
 unsafe fn forward_wheel_to_source(pip_hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) {
     let Some(src) = STATE.with(|s| {
         s.try_borrow()
@@ -1460,6 +1512,38 @@ unsafe fn forward_wheel_to_source(pip_hwnd: HWND, msg: u32, wparam: WPARAM, lpar
     let occluded = is_point_occluded_for_window(src, target_screen_pt);
 
     if is_chromium && occluded {
+        let ex_style = GetWindowLongW(src, GWL_EXSTYLE);
+        if is_layered_invisible_style(ex_style) {
+            // Mode D (alpha=1 invisible browser): deliver coordinate-aware WM_MOUSEWHEEL /
+            // WM_MOUSEHWHEEL while temporarily non-transparent & topmost (no activate) so
+            // Chromium hit-tests nested scrollables accurately without any visual flash.
+            let mut client_pt = target_screen_pt;
+            let _ = ScreenToClient(target_hwnd, &mut client_pt);
+            let client_lp = pack_lparam_point(client_pt.x, client_pt.y);
+            let screen_lp = pack_lparam_point(target_screen_pt.x, target_screen_pt.y);
+            let _guard = LayeredWheelDispatchGuard::enter(src, ex_style);
+            let mut _res = 0usize;
+            let _ = SendMessageTimeoutW(
+                target_hwnd,
+                WM_MOUSEMOVE,
+                WPARAM(0),
+                client_lp,
+                SMTO_ABORTIFHUNG,
+                50,
+                Some(&mut _res),
+            );
+            let _ = SendMessageTimeoutW(
+                target_hwnd,
+                msg,
+                wparam,
+                screen_lp,
+                SMTO_ABORTIFHUNG,
+                50,
+                Some(&mut _res),
+            );
+            return;
+        }
+
         let delta = ((wparam.0 >> 16) as u16 as i16) as i32;
         let is_horizontal = msg == WM_MOUSEHWHEEL || (wparam.0 & MK_SHIFT_FLAG) != 0;
         let steps = STATE.with(|s| {
@@ -4327,6 +4411,283 @@ mod tests {
                 let _ = PostMessageW(edit_hwnd, windows::Win32::UI::WindowsAndMessaging::WM_CLOSE, WPARAM(0), LPARAM(0));
                 let _ = edit_thread.join();
             }
+        }
+
+        #[test]
+        #[ignore = "spawns external msedge.exe to empirically probe nested scrollable wheel forwarding"]
+        fn win32_chromium_nested_scrollable_wheel_forwarding() {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetWindowLongW, GetWindowTextW, SendMessageTimeoutW, SetLayeredWindowAttributes,
+                SetWindowLongW, GWL_EXSTYLE, HWND_TOP, LWA_ALPHA, SMTO_ABORTIFHUNG,
+                SWP_NOZORDER, WS_EX_LAYERED, WS_EX_TRANSPARENT,
+            };
+
+            let _guard = WIN32_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            let edge_path = [
+                r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+                r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+            ]
+            .into_iter()
+            .find(|p| std::path::Path::new(p).exists());
+            let Some(edge_exe) = edge_path else {
+                eprintln!("Edge not installed; skipping nested scrollable probe");
+                return;
+            };
+
+            let profile_dir = std::env::temp_dir().join(format!(
+                "kodesk-edge-scroll-{}",
+                std::process::id()
+            ));
+            let html_path = profile_dir.join("scroll_test.html");
+            let _ = std::fs::remove_dir_all(&profile_dir);
+            let _ = std::fs::create_dir_all(&profile_dir);
+
+            let html = r#"<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>SCROLL:0:0</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #18191a; color: #fff; font-family: sans-serif; }
+  #main { height: 3000px; padding: 20px; }
+  #chat {
+    position: fixed;
+    right: 20px;
+    bottom: 20px;
+    width: 320px;
+    height: 300px;
+    overflow-y: auto;
+    background: #242526;
+    border: 2px solid #08f;
+    padding: 12px;
+    box-sizing: border-box;
+  }
+  .msg { height: 60px; margin-bottom: 10px; background: #3a3b3c; }
+</style>
+</head>
+<body>
+  <div id="main"><h1>Main Feed</h1><p>Scroll me</p></div>
+  <div id="chat"></div>
+  <script>
+    const chat = document.getElementById('chat');
+    for (let i = 0; i < 30; i++) {
+      const d = document.createElement('div');
+      d.className = 'msg';
+      d.textContent = 'Msg ' + i;
+      chat.appendChild(d);
+    }
+    function upd() {
+      document.title = 'SCROLL:' + Math.round(window.scrollY) + ':' + Math.round(chat.scrollTop);
+    }
+    window.addEventListener('scroll', upd, { passive: true });
+    chat.addEventListener('scroll', upd, { passive: true });
+    upd();
+  </script>
+</body>
+</html>"#;
+            std::fs::write(&html_path, html).expect("write scroll_test.html");
+            let file_url = format!(
+                "file:///{}",
+                html_path.to_string_lossy().replace('\\', "/")
+            );
+
+            let mut child = std::process::Command::new(edge_exe)
+                .args([
+                    "--new-window",
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    &format!("--user-data-dir={}", profile_dir.display()),
+                    "--window-size=900,650",
+                    "--window-position=80,80",
+                    &file_url,
+                ])
+                .spawn()
+                .expect("spawn isolated Edge scroll window");
+            let root_pid = child.id();
+
+            unsafe {
+                struct EdgeSearch {
+                    pid: u32,
+                    found: isize,
+                }
+                unsafe extern "system" fn enum_edge(hwnd: HWND, lp: LPARAM) -> BOOL {
+                    let s = &mut *(lp.0 as *mut EdgeSearch);
+                    if !IsWindowVisible(hwnd).as_bool() {
+                        return BOOL(1);
+                    }
+                    let mut p = 0u32;
+                    GetWindowThreadProcessId(hwnd, Some(&mut p));
+                    if p == s.pid && window_class_name(hwnd).starts_with("Chrome_WidgetWin_") {
+                        let mut rc = RECT::default();
+                        if GetWindowRect(hwnd, &mut rc).is_ok()
+                            && (rc.right - rc.left) > 400
+                            && (rc.bottom - rc.top) > 300
+                        {
+                            s.found = hwnd.0 as isize;
+                            return BOOL(0);
+                        }
+                    }
+                    BOOL(1)
+                }
+
+                let read_scroll = |h: HWND| -> (i32, i32, String) {
+                    let mut buf = [0u16; 256];
+                    let n = GetWindowTextW(h, &mut buf) as usize;
+                    let title = String::from_utf16_lossy(&buf[..n]);
+                    if let Some(rest) = title.split("SCROLL:").nth(1) {
+                        let nums: Vec<&str> = rest.split(' ').next().unwrap_or("").split(':').collect();
+                        if nums.len() >= 2 {
+                            let m = nums[0].parse::<i32>().unwrap_or(-1);
+                            let c = nums[1].parse::<i32>().unwrap_or(-1);
+                            return (m, c, title);
+                        }
+                    }
+                    (-1, -1, title)
+                };
+
+                let mut edge_hwnd_raw = 0isize;
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < deadline {
+                    let mut search = EdgeSearch {
+                        pid: root_pid,
+                        found: 0,
+                    };
+                    let _ = windows::Win32::UI::WindowsAndMessaging::EnumWindows(
+                        Some(enum_edge),
+                        LPARAM(&mut search as *mut EdgeSearch as isize),
+                    );
+                    if search.found != 0 {
+                        let h = HWND(search.found as *mut c_void);
+                        let (m, c, _) = read_scroll(h);
+                        if m >= 0 && c >= 0 {
+                            edge_hwnd_raw = search.found;
+                            break;
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(120));
+                }
+
+                assert_ne!(edge_hwnd_raw, 0, "Edge scroll test page did not load");
+                let edge_hwnd = HWND(edge_hwnd_raw as *mut c_void);
+                let mut rc = RECT::default();
+                let _ = GetWindowRect(edge_hwnd, &mut rc);
+
+                // Points inside #chat (fixed right:20 bottom:20 width:320 height:300) and #main
+                let chat_pt = POINT {
+                    x: rc.right - 140,
+                    y: rc.bottom - 140,
+                };
+                let main_pt = POINT {
+                    x: rc.left + 160,
+                    y: rc.top + 260,
+                };
+                let rwh = resolve_child_hwnd_at_screen_pt(edge_hwnd, chat_pt, true);
+                let mut chat_client_pt = chat_pt;
+                let _ = ScreenToClient(rwh, &mut chat_client_pt);
+                let mut main_client_pt = main_pt;
+                let _ = ScreenToClient(rwh, &mut main_client_pt);
+                eprintln!(
+                    "edge={edge_hwnd:?} rwh={rwh:?} rwh_class={} rc=({},{},{},{}) chat_pt=({},{}) main_pt=({},{})",
+                    window_class_name(rwh),
+                    rc.left,
+                    rc.top,
+                    rc.right,
+                    rc.bottom,
+                    chat_pt.x,
+                    chat_pt.y,
+                    main_pt.x,
+                    main_pt.y
+                );
+
+                // Enter Mode D (layered-invisible, click-through, HWND_BOTTOM)
+                let orig_ex = GetWindowLongW(edge_hwnd, GWL_EXSTYLE);
+                let _ = SetWindowLongW(
+                    edge_hwnd,
+                    GWL_EXSTYLE,
+                    orig_ex | (WS_EX_LAYERED.0 | WS_EX_TRANSPARENT.0) as i32,
+                );
+                let _ = SetLayeredWindowAttributes(edge_hwnd, COLORREF(0), 1, LWA_ALPHA);
+                let _ = SetWindowPos(
+                    edge_hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                );
+                thread::sleep(Duration::from_millis(700));
+                let fg_before_scroll = GetForegroundWindow();
+
+                let wheel_down_wp = WPARAM((-360i16 as u16 as usize) << 16);
+
+                // Strategy B via production LayeredWheelDispatchGuard
+                let dispatch_b = |target: HWND, screen_pt: POINT, client_pt: POINT| {
+                    let cur_ex = GetWindowLongW(edge_hwnd, GWL_EXSTYLE);
+                    assert!(is_layered_invisible_style(cur_ex));
+                    let _guard = LayeredWheelDispatchGuard::enter(edge_hwnd, cur_ex);
+                    let mut _res = 0usize;
+                    let _ = SendMessageTimeoutW(
+                        target,
+                        WM_MOUSEMOVE,
+                        WPARAM(0),
+                        pack_lparam_point(client_pt.x, client_pt.y),
+                        SMTO_ABORTIFHUNG,
+                        50,
+                        Some(&mut _res),
+                    );
+                    let _ = SendMessageTimeoutW(
+                        target,
+                        WM_MOUSEWHEEL,
+                        wheel_down_wp,
+                        pack_lparam_point(screen_pt.x, screen_pt.y),
+                        SMTO_ABORTIFHUNG,
+                        50,
+                        Some(&mut _res),
+                    );
+                };
+
+                dispatch_b(rwh, chat_pt, chat_client_pt);
+                thread::sleep(Duration::from_millis(250));
+                let (m_b_chat, c_b_chat, _) = read_scroll(edge_hwnd);
+                eprintln!("LayeredWheelDispatchGuard chat: main={m_b_chat} chat={c_b_chat}");
+                assert!(c_b_chat > 0, "nested #chat container did not scroll: main={m_b_chat} chat={c_b_chat}");
+                assert_eq!(m_b_chat, 0, "scrolling over #chat leaked to main page: main={m_b_chat} chat={c_b_chat}");
+
+                dispatch_b(rwh, main_pt, main_client_pt);
+                thread::sleep(Duration::from_millis(250));
+                let (m_b_main, c_b_main, _) = read_scroll(edge_hwnd);
+                eprintln!("LayeredWheelDispatchGuard main: main={m_b_main} chat={c_b_main}");
+                assert!(m_b_main > 0, "main page did not scroll: main={m_b_main} chat={c_b_main}");
+                assert_eq!(c_b_main, c_b_chat, "scrolling over #main leaked to #chat");
+
+                let fg_after_scroll = GetForegroundWindow();
+                let ex_after = GetWindowLongW(edge_hwnd, GWL_EXSTYLE);
+                let _ = (SWP_NOZORDER, HWND_TOP);
+                eprintln!(
+                    "fg_before_scroll={fg_before_scroll:?} fg_after_scroll={fg_after_scroll:?} ex_after_has_transparent={}",
+                    is_layered_invisible_style(ex_after)
+                );
+                assert_eq!(fg_before_scroll, fg_after_scroll, "scrolling stole foreground focus");
+                assert!(is_layered_invisible_style(ex_after), "Mode D WS_EX_LAYERED | WS_EX_TRANSPARENT was not restored");
+
+                // Restore Edge cleanly before exit
+                let _ = SetWindowLongW(edge_hwnd, GWL_EXSTYLE, orig_ex);
+            }
+
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&profile_dir);
+        }
+
+        #[test]
+        fn layered_invisible_style_detection() {
+            let layered = WS_EX_LAYERED.0 as i32;
+            let transparent = WS_EX_TRANSPARENT.0 as i32;
+            assert!(is_layered_invisible_style(layered | transparent));
+            assert!(!is_layered_invisible_style(layered));
+            assert!(!is_layered_invisible_style(transparent));
+            assert!(!is_layered_invisible_style(0));
         }
     }
 }
