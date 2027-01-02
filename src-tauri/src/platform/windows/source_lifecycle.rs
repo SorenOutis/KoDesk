@@ -11,8 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, SetForegroundWindow,
     SetWindowPos, ShowWindow, ShowWindowAsync, HWND_BOTTOM, HWND_TOPMOST, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_ASYNCWINDOWPOS, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE,
-    WINDOWPLACEMENT,
+    SWP_NOMOVE, SWP_NOSIZE, SW_MAXIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, WINDOWPLACEMENT,
+    WPF_RESTORETOMAXIMIZED,
 };
 
 use crate::platform::windows::enumerator::is_window_elevated;
@@ -26,8 +26,8 @@ pub const MAX_AUTO_RESTORE_ATTEMPTS: u32 = 2;
 pub const RAPID_MINIMIZE_WINDOW_TICKS: u32 = 4;
 /// Rapid minimize/restore cycles within the cooldown window before tripping the circuit-breaker.
 pub const MAX_RAPID_MINIMIZE_CYCLES: u32 = 3;
-/// Ticks allowed for an off-screen move to settle before falling back (~1.25s).
-pub const HIDING_SETTLE_MAX_TICKS: u32 = 5;
+/// Ticks allowed for an off-screen move to settle before falling back (~1.5s).
+pub const HIDING_SETTLE_MAX_TICKS: u32 = 6;
 /// Re-assert `ITaskbarList::DeleteTab` every ~1s (4 × 250ms) while hidden so apps that
 /// recreate their taskbar button stay suppressed automatically.
 pub const TASKBAR_REASSERT_TICKS: u32 = 4;
@@ -183,6 +183,7 @@ pub struct LifecycleTickOutcome {
     pub bury_source_behind: bool,
     pub enter_hidden_mode: bool,
     pub exit_hidden_mode: bool,
+    pub reapply_primary_offscreen: bool,
     pub retry_alternate_offscreen: bool,
     pub reassert_taskbar_hide: bool,
     pub phase_changed: bool,
@@ -195,6 +196,7 @@ pub struct LifecycleTickOutcome {
 pub struct SourceLifecycleManager {
     phase: SourceLifecyclePhase,
     hidden_requested: bool,
+    auto_hide_on_minimize: bool,
     interactive: bool,
     is_minimized_state: bool,
     restore_failed: bool,
@@ -218,6 +220,7 @@ impl SourceLifecycleManager {
                         ticks_waiting: 0,
                     },
                     hidden_requested: false,
+                    auto_hide_on_minimize: false,
                     interactive: false,
                     is_minimized_state: true,
                     restore_failed: false,
@@ -236,6 +239,7 @@ impl SourceLifecycleManager {
                 Self {
                     phase: SourceLifecyclePhase::Visible,
                     hidden_requested: false,
+                    auto_hide_on_minimize: false,
                     interactive: false,
                     is_minimized_state: false,
                     restore_failed: false,
@@ -250,6 +254,12 @@ impl SourceLifecycleManager {
                 false,
             )
         }
+    }
+
+    /// When enabled, clicking Minimize on the source window automatically hides it off-screen
+    /// and removes its taskbar button instead of popping it back onto the visible desktop.
+    pub fn set_auto_hide_on_minimize(&mut self, enabled: bool) {
+        self.auto_hide_on_minimize = enabled;
     }
 
     pub fn phase(&self) -> SourceLifecyclePhase {
@@ -414,7 +424,15 @@ impl SourceLifecycleManager {
                         return out;
                     }
                     let next = ticks_waiting.saturating_add(1);
-                    if next == 2 && !self.tried_alt_offscreen {
+                    if next == 1 && !is_now_minimized {
+                        // Re-apply primary off-screen move once after async unmaximize/restore settles.
+                        self.phase = SourceLifecyclePhase::Hiding {
+                            ticks_waiting: next,
+                        };
+                        out.reapply_primary_offscreen = true;
+                        return out;
+                    }
+                    if next == 3 && !self.tried_alt_offscreen {
                         self.tried_alt_offscreen = true;
                         self.phase = SourceLifecyclePhase::Hiding {
                             ticks_waiting: next,
@@ -515,6 +533,16 @@ impl SourceLifecycleManager {
                     self.restore_failed = true;
                     self.pending_bury = false;
                     self.phase = SourceLifecyclePhase::Error;
+                    out.phase_changed = true;
+                } else if self.auto_hide_on_minimize {
+                    self.restore_failed = false;
+                    self.pending_bury = true;
+                    self.hidden_requested = true;
+                    self.tried_alt_offscreen = false;
+                    self.hidden_ticks = 0;
+                    self.phase = SourceLifecyclePhase::Hiding { ticks_waiting: 0 };
+                    out.trigger_restore_behind = true;
+                    out.enter_hidden_mode = true;
                     out.phase_changed = true;
                 } else {
                     self.restore_failed = false;
@@ -623,13 +651,14 @@ pub unsafe fn capture_window_snapshot(hwnd: HWND) -> Option<SavedWindowSnapshot>
     GetWindowThreadProcessId(hwnd, Some(&mut pid));
     let was_visible = IsWindowVisible(hwnd).as_bool();
     let was_minimized = IsIconic(hwnd).as_bool();
-    let was_maximized = IsZoomed(hwnd).as_bool();
-
     let mut wp = WINDOWPLACEMENT {
         length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
         ..Default::default()
     };
-    let (x, y, w, h) = if GetWindowPlacement(hwnd, &mut wp).is_ok() {
+    let has_wp = GetWindowPlacement(hwnd, &mut wp).is_ok();
+    let was_maximized = IsZoomed(hwnd).as_bool()
+        || (was_minimized && has_wp && (wp.flags.0 & WPF_RESTORETOMAXIMIZED.0) != 0);
+    let (x, y, w, h) = if has_wp {
         let rc = wp.rcNormalPosition;
         if rc.right > rc.left && rc.bottom > rc.top {
             (rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top)
@@ -734,6 +763,36 @@ pub unsafe fn apply_hidden_mode(
     Ok(snap)
 }
 
+/// Primary off-screen move targeting the right virtual screen edge (non-activating).
+/// Used on tick 1 after async unmaximize/restore so maximized windows stay hidden off-screen.
+pub unsafe fn move_to_primary_offscreen(source_hwnd: HWND, pip_hwnd: HWND) {
+    if !IsWindow(source_hwnd).as_bool() {
+        return;
+    }
+    let (vl, vt, vr, _vb) = virtual_screen_bounds();
+    let (off_x, off_y) = compute_offscreen_origin(vl, vt, vr - vl);
+    let _ = SetWindowPos(
+        source_hwnd,
+        HWND_BOTTOM,
+        off_x,
+        off_y,
+        0,
+        0,
+        SWP_NOACTIVATE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS,
+    );
+    if IsWindow(pip_hwnd).as_bool() {
+        let _ = SetWindowPos(
+            pip_hwnd,
+            HWND_TOPMOST,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+
 /// Alternate off-screen move targeting the left edge when a window clamps against the right edge.
 pub unsafe fn move_to_alternate_offscreen(source_hwnd: HWND, pip_hwnd: HWND) {
     if !IsWindow(source_hwnd).as_bool() {
@@ -822,8 +881,8 @@ pub unsafe fn restore_from_hidden_mode(
         let _ = SetForegroundWindow(source_hwnd);
     } else if snap.was_maximized {
         let _ = ShowWindowAsync(source_hwnd, SW_MAXIMIZE);
-    } else if snap.was_minimized {
-        let _ = ShowWindowAsync(source_hwnd, SW_MINIMIZE);
+    } else if IsIconic(source_hwnd).as_bool() {
+        let _ = ShowWindowAsync(source_hwnd, SW_SHOWNOACTIVATE);
     }
 
     if IsWindow(pip_hwnd).as_bool() {
@@ -1020,6 +1079,8 @@ mod tests {
 
         let (mut m, _) = SourceLifecycleManager::new(false);
         assert!(m.request_hide());
+        let reapply = m.on_tick(false, false, false, true);
+        assert!(reapply.reapply_primary_offscreen);
         let _ = m.on_tick(false, false, false, true);
         let alt = m.on_tick(false, false, false, true);
         assert!(alt.retry_alternate_offscreen);
@@ -1036,5 +1097,26 @@ mod tests {
             }
         }
         assert_eq!(reasserts, 1);
+    }
+
+    #[test]
+    fn auto_hide_on_minimize_transitions_into_hidden_mode() {
+        let (mut m, _) = SourceLifecycleManager::new(false);
+        m.set_auto_hide_on_minimize(true);
+
+        let min = m.on_tick(true, false, false, true);
+        assert!(min.trigger_restore_behind);
+        assert!(min.enter_hidden_mode);
+        assert!(min.phase_changed);
+        assert_eq!(m.phase(), SourceLifecyclePhase::Hiding { ticks_waiting: 0 });
+
+        // Tick 1 after unminimize re-applies primary off-screen move
+        let reapply = m.on_tick(false, false, false, true);
+        assert!(reapply.reapply_primary_offscreen);
+
+        // Once off-screen, settles into HiddenPassive
+        let hidden = m.on_tick(false, false, true, true);
+        assert!(hidden.phase_changed);
+        assert_eq!(m.phase(), SourceLifecyclePhase::HiddenPassive);
     }
 }

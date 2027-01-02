@@ -165,6 +165,8 @@ impl PipSessionManager {
                 }
             });
 
+        let is_elevated = is_window_elevated(source_hwnd);
+        let auto_hide_on_start = !is_elevated;
         let (handle, actual_w, actual_h, is_min, active_engine, fallback_reason) =
             spawn_dwm_pip_window_with_lifecycle(
                 source_hwnd,
@@ -175,12 +177,12 @@ impl PipSessionManager {
                 opacity,
                 locked,
                 offset_index,
+                auto_hide_on_start,
                 self.db.clone(),
                 callback,
                 Some(lifecycle_cb),
             )?;
 
-        let is_elevated = is_window_elevated(source_hwnd);
         let input_capability = classify_input_capability(&process_name, is_elevated)
             .as_str()
             .to_string();
@@ -197,8 +199,10 @@ impl PipSessionManager {
             interactive: false,
             visible: true,
             is_minimized: is_min,
-            hidden_mode: false,
-            lifecycle_state: if is_min {
+            hidden_mode: auto_hide_on_start,
+            lifecycle_state: if auto_hide_on_start {
+                "hiding".to_string()
+            } else if is_min {
                 "restoring".to_string()
             } else {
                 "visible".to_string()
